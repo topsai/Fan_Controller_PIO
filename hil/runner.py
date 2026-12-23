@@ -36,8 +36,9 @@ class ScenarioRunner:
         started = time.monotonic()
         steps = []
         cleanup = {"locked": False, "error": None}
-        scenario_allows_outputs = bool(scenario.get("requires_outputs")) and allow_outputs
+        scenario_allows_outputs = scenario.get("requires_outputs") is True and allow_outputs
         try:
+            self.client.command("OUTPUTS LOCK")
             for index, definition in enumerate(scenario["steps"], start=1):
                 if self.stop_requested():
                     raise RuntimeError("cancelled")
@@ -46,7 +47,7 @@ class ScenarioRunner:
                 failures = []
                 try:
                     command = definition.get("command")
-                    if command == "OUTPUTS UNLOCK" and not scenario_allows_outputs:
+                    if command and command.split() == ["OUTPUTS", "UNLOCK"] and not scenario_allows_outputs:
                         raise PermissionError("scenario has no confirmed output permission")
                     if "wait_seconds" in definition:
                         self._wait(float(definition["wait_seconds"]), float(definition.get("heartbeat_seconds", 2.0)))
@@ -79,6 +80,10 @@ class ScenarioRunner:
                 self.progress({"event": "step", **item})
                 if failures:
                     break
+        except Exception as error:
+            steps.append({"index": len(steps) + 1, "definition": {"command": "cancelled" if self.stop_requested() else "OUTPUTS LOCK"},
+                          "response": None, "assertions": {}, "passed": False,
+                          "failures": [str(error)], "duration_ms": 0})
         finally:
             try:
                 self.client.command("OUTPUTS LOCK", timeout=1.0)

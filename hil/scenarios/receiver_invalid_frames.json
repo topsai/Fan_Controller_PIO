@@ -2,11 +2,22 @@
   "version": 1,
   "name": "receiver invalid frames",
   "steps": [
-    {"command": "RESET"},
-    {"command": "REMOTE INVALID c3 crc"},
-    {"command": "REMOTE INVALID c3 unknown_address"},
-    {"command": "REMOTE INVALID c3 unknown_command"},
-    {"command": "REMOTE INVALID c3 truncated"},
-    {"command": "STATUS", "expect": {"connected": false, "outputs_unlocked": false}}
+    {"command":"RESET"},
+    {"command":"REMOTE CONTROL c3 0 1 0 8"},
+    {"command":"REMOTE CONTROL c3 0 1 0 8"},
+    {"command":"REMOTE CONTROL c3 0 1 0 8"},
+    {"command":"REMOTE CONTROL c3 0 1 0 0"},
+    {"command":"REMOTE CONTROL c3 500 1 0 0"},
+    {"command":"REMOTE REPEAT 3"},
+    {"command":"STATUS","expect":{"radio_protocol":3,"outputs_unlocked":false,"drive_enabled":true,"source_locked":false,"expected_outputs.pwm":89,"actual_outputs.pwm":76,"remote.frame_result":8}},
+    {"command":"REMOTE INVALID c3 session"},
+    {"command":"STATUS","expect":{"radio_protocol":3,"outputs_unlocked":false,"drive_enabled":true,"source_locked":false,"expected_outputs.pwm":89,"actual_outputs.pwm":76,"remote.frame_result":5}},
+    {"command":"REMOTE INVALID c3 crc"},
+    {"command":"REMOTE INVALID c3 unknown_address"},
+    {"command":"REMOTE INVALID c3 unknown_command"},
+    {"command":"REMOTE INVALID c3 truncated"},
+    {"command":"REMOTE INVALID c3 stale"},
+    {"wait_seconds":0.2},
+    {"command":"STATUS","expect":{"radio_protocol":3,"outputs_unlocked":false,"drive_enabled":false,"source_locked":true,"expected_outputs.pwm":76,"actual_outputs.pwm":76,"failsafe":true}}
   ]
 }

@@ -1,30 +1,24 @@
 #!/usr/bin/env python3
-"""Serial diagnostic connectivity and stability test.
-
-The test talks to firmware diagnostic commands over USB serial. It injects
-simulated control data into the receiver and simulated status data into the
-remote, then checks both sides report a connected diagnostic state.
-"""
+"""Exercise V3 HIL over USB serial with hardware outputs locked."""
 
 import argparse
-import re
+from contextlib import ExitStack
+import math
+from pathlib import Path
+import struct
 import sys
 import time
 
-try:
-    import serial
-except ImportError as exc:
-    raise SystemExit("pyserial is required. Run this through PlatformIO's Python or install pyserial.") from exc
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from hil.protocol import HilClient
+from hil.transport import SerialTransport
 
 
 SHORT_SECONDS = 10
 LONG_SECONDS = 30 * 60
-CONTROL_FLAG_TAKEOVER_REQUEST = 0x01
-STATUS_RE = re.compile(
-    r"DIAG STATUS role=(?P<role>\S+) connected=(?P<connected>[01]) "
-    r"rx=(?P<rx>\d+) lost=(?P<lost>\d+) faults=(?P<faults>\d+)"
-    r"(?: ignored=(?P<ignored>\d+))?(?: active=(?P<active>\S+))?"
-)
+SOURCES = {"transmitter": "c3", "s3_transmitter": "s3"}
 
 
 def parse_args():
@@ -37,7 +31,7 @@ def parse_args():
     parser.add_argument("--duration", type=int, default=SHORT_SECONDS, help="Test duration in seconds")
     parser.add_argument("--long", action="store_true", help="Run the explicit 30 minute stability test")
     parser.add_argument("--allow-long", action="store_true", help="Allow custom durations longer than 10 seconds")
-    parser.add_argument("--interval", type=float, default=1.0, help="Simulation interval in seconds")
+    parser.add_argument("--interval", type=float, default=1.0, help="HIL sample interval in seconds")
     args = parser.parse_args()
     if args.long:
         args.duration = LONG_SECONDS
@@ -48,179 +42,107 @@ def parse_args():
         parser.error("--remote-port cannot be combined with --remote-a/--remote-b")
     if not args.remote_port and not (args.remote_a and args.remote_b):
         parser.error("provide --remote-port, or provide both --remote-a and --remote-b")
+    if args.duration <= 0 or not math.isfinite(args.interval) or args.interval <= 0:
+        parser.error("duration and interval must be positive and finite")
     return args
 
 
-class DiagnosticPort:
-    def __init__(self, name, port, baud):
-        self.name = name
-        self.serial = serial.Serial(port, baudrate=baud, timeout=0.15, write_timeout=1)
-        self.lines = []
-
-    def close(self):
-        self.serial.close()
-
-    def write_line(self, line):
-        self.serial.write((line + "\n").encode("utf-8"))
-        self.serial.flush()
-
-    def read_available(self, seconds=0.2):
-        deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
-            raw = self.serial.readline()
-            if not raw:
-                continue
-            text = raw.decode("utf-8", errors="replace").strip()
-            if text:
-                self.lines.append(text)
-
-    def command(self, line, expected_prefix, timeout=2.0):
-        start_index = len(self.lines)
-        self.write_line(line)
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            self.read_available(0.05)
-            for item in reversed(self.lines[start_index:]):
-                if item.startswith(expected_prefix):
-                    return item
-        raise RuntimeError(f"{self.name} did not respond to {line!r}; last lines: {self.lines[-5:]}")
-
-    def status(self):
-        line = self.command("DIAG STATUS", "DIAG STATUS")
-        match = STATUS_RE.match(line)
-        if not match:
-            raise RuntimeError(f"{self.name} returned malformed status: {line}")
-        parsed = {}
-        for key, value in match.groupdict().items():
-            if value is None:
-                parsed[key] = 0 if key == "ignored" else None
-            elif key in ("role", "active"):
-                parsed[key] = value
-            else:
-                parsed[key] = int(value)
-        return parsed
+def status_frame(sequence, accepted):
+    # Packed StatusPacket through session, then CRC-8 and the unused HIL tag.
+    body = struct.pack("<BBBIhH4BHBIQ", 0x5A, 2, 3, sequence, -55, 4800,
+                       0, 0, 0, 0, 0, 2, accepted, 1)
+    crc = 0
+    for byte in body:
+        crc ^= byte
+        for _ in range(8):
+            crc = ((crc << 1) ^ (7 if crc & 0x80 else 0)) & 0xFF
+    return (body + bytes([crc]) + bytes(16)).hex()
 
 
-def run_single_remote_test(args):
-    receiver = DiagnosticPort("receiver", args.receiver_port, args.baud)
-    remote = DiagnosticPort("remote", args.remote_port, args.baud)
-    try:
+def locked_status(client, roles):
+    state = client.command("STATUS")
+    role = state.get("role")
+    if role not in roles or state.get("outputs_unlocked") is not False:
+        raise RuntimeError(f"unexpected role or hardware lock: {state}")
+    outputs = state["actual_outputs"]
+    if role == "receiver":
+        if state.get("radio_protocol") != 3 or outputs.get("pwm") != 76:
+            raise RuntimeError(f"expected V3 receiver with neutral PWM: {state}")
+    elif outputs.get("radio_send") is not False:
+        raise RuntimeError(f"radio output not locked: {state}")
+    return state
+
+
+def acquire(receiver, source, takeover=False, challenger=None):
+    # Keep the large STATUS response outside the 80 ms inter-frame window.
+    flags = 9 if takeover else 8
+    previous = None
+    for flag in (flags, flags, flags, 0):
+        now = time.monotonic()
+        if previous is not None and now - previous > 0.080:
+            raise RuntimeError(f"{source} control gap exceeded 80 ms")
+        previous = now
+        receiver.command(f"REMOTE CONTROL {source} 0 1 0 {flag}")
+    accepted = receiver.sequence
+    if challenger:
+        receiver.command(f"REMOTE CONTROL {challenger} 0 1 0 8")
+    state = locked_status(receiver, ("receiver",))
+    if (state.get("active_controller") != source or state.get("connected") is not True
+            or state.get("drive_enabled") is not True or state.get("source_locked") is not False
+            or state["remote"]["sequence"] != accepted):
+        raise RuntimeError(f"expected neutral authorization for {source}: {state}")
+    return accepted
+
+
+def run(args):
+    ports = [args.remote_port] if args.remote_port else [args.remote_a, args.remote_b]
+    with ExitStack() as stack:
+        def open_client(port):
+            transport = SerialTransport(port, args.baud)
+            stack.callback(transport.close)
+            return HilClient(transport)
+
+        receiver = open_client(args.receiver_port)
+        remotes = [open_client(port) for port in ports]
         time.sleep(1.5)
-        receiver.read_available(0.2)
-        remote.read_available(0.2)
+        for client in [receiver, *remotes]:
+            client.command("OUTPUTS LOCK")
+            client.command("RESET")
+        locked_status(receiver, ("receiver",))
+        roles = [locked_status(tx, SOURCES)["role"] for tx in remotes]
+        if len(roles) == 2 and roles != ["transmitter", "s3_transmitter"]:
+            raise RuntimeError("expected C3 on --remote-a and S3 on --remote-b")
 
-        receiver_pong = receiver.command("DIAG PING", "DIAG PONG")
-        remote_pong = remote.command("DIAG PING", "DIAG PONG")
-        print(receiver_pong)
-        print(remote_pong)
-        remote_source = "s3" if "role=s3_transmitter" in remote_pong else "c3"
-
-        start = time.monotonic()
-        next_tick = start
+        active = SOURCES[roles[0]]
+        end = time.monotonic() + args.duration
         samples = 0
-        last_receiver_status = None
-        last_remote_status = None
-        while time.monotonic() - start < args.duration:
-            now = time.monotonic()
-            if now < next_tick:
-                time.sleep(min(0.05, next_tick - now))
-                continue
-            elapsed = int(now - start)
-            throttle = ((elapsed % 5) - 2) * 120
-            takeover_flags = CONTROL_FLAG_TAKEOVER_REQUEST if samples == 0 else 0
-            inject_receiver_source(receiver, remote_source, throttle=throttle, flags=takeover_flags, packets=3)
-            remote.command(f"DIAG SIMSTATUS -55 4800 {elapsed % 80} 2", "DIAG OK")
-            last_receiver_status = receiver.status()
-            last_remote_status = remote.status()
-            if last_receiver_status["connected"] != 1 or last_remote_status["connected"] != 1:
-                raise RuntimeError(f"connectivity dropped: receiver={last_receiver_status} remote={last_remote_status}")
+        while time.monotonic() < end:
+            tick = time.monotonic()
+            challenger = None
+            if len(roles) == 2:
+                challenger = "s3" if active == "c3" else "c3"
+            accepted = acquire(receiver, active, challenger=challenger)
+            if challenger:
+                accepted = acquire(receiver, challenger, takeover=True)
+                active = challenger
+
+            frame = status_frame(samples + 1, accepted)
+            for tx, role in zip(remotes, roles):
+                tx.command(f"STATUS FRAME {frame}")
+                state = locked_status(tx, (role,))
+                if state.get("connected") is not True or state.get("accepted_sequence") != accepted:
+                    raise RuntimeError(f"{role} did not apply HIL status: {state}")
             samples += 1
-            print(f"sample={samples} receiver={last_receiver_status} remote={last_remote_status}")
-            next_tick += args.interval
-
-        if samples == 0:
-            raise RuntimeError("no diagnostic samples were collected")
-        print(f"PASS duration={args.duration}s samples={samples}")
-    finally:
-        receiver.close()
-        remote.close()
-
-
-def inject_receiver_source(receiver, source, throttle=0, flags=0, packets=1):
-    for _ in range(packets):
-        receiver.command(f"DIAG SIMCTRLFROM {source} {throttle} 1 0 {flags}", "DIAG OK")
-
-
-def require_active(receiver, expected):
-    status = receiver.status()
-    if status.get("active") != expected:
-        raise RuntimeError(f"expected active={expected}, got {status}")
-    return status
-
-
-def run_switching_test(args):
-    receiver = DiagnosticPort("receiver", args.receiver_port, args.baud)
-    remote_a = DiagnosticPort("remote-a", args.remote_a, args.baud)
-    remote_b = DiagnosticPort("remote-b", args.remote_b, args.baud)
-    try:
-        time.sleep(1.5)
-        for port in (receiver, remote_a, remote_b):
-            port.read_available(0.2)
-
-        print(receiver.command("DIAG PING", "DIAG PONG"))
-        print(remote_a.command("DIAG PING", "DIAG PONG"))
-        print(remote_b.command("DIAG PING", "DIAG PONG"))
-
-        def status_remotes(speed):
-            remote_a.command(f"DIAG SIMSTATUS -55 4800 {speed} 2", "DIAG OK")
-            remote_b.command(f"DIAG SIMSTATUS -58 4800 {speed} 2", "DIAG OK")
-            a_status = remote_a.status()
-            b_status = remote_b.status()
-            if a_status["connected"] != 1 or b_status["connected"] != 1:
-                raise RuntimeError(f"remote diagnostic connection dropped: A={a_status} B={b_status}")
-
-        start = time.monotonic()
-        next_tick = start
-        samples = 0
-        active = "c3"
-        inject_receiver_source(receiver, active, throttle=120, packets=3)
-        require_active(receiver, active)
-        status_remotes(0)
-
-        while time.monotonic() - start < args.duration:
-            now = time.monotonic()
-            if now < next_tick:
-                time.sleep(min(0.05, next_tick - now))
-                continue
-
-            challenger = "s3" if active == "c3" else "c3"
-            inject_receiver_source(receiver, challenger, throttle=240, packets=1)
-            locked_status = require_active(receiver, active)
-            inject_receiver_source(receiver, challenger, throttle=0, flags=CONTROL_FLAG_TAKEOVER_REQUEST, packets=3)
-            switched_status = require_active(receiver, challenger)
-            status_remotes(samples % 80)
-
-            samples += 1
-            print(f"switch={samples} locked={locked_status} switched={switched_status}")
-            active = challenger
-            next_tick += args.interval
-
-        if samples == 0:
-            raise RuntimeError("no switching samples were collected")
-        print(f"PASS switching duration={args.duration}s samples={samples}")
-    finally:
-        receiver.close()
-        remote_a.close()
-        remote_b.close()
+            print(f"HIL sample={samples} active={active} accepted={accepted}")
+            time.sleep(max(0, min(end, tick + args.interval) - time.monotonic()))
+        if not samples:
+            raise RuntimeError("no HIL samples collected")
+    print(f"PASS serial HIL duration={args.duration}s samples={samples}")
 
 
 def main():
     try:
-        args = parse_args()
-        if args.remote_port:
-            run_single_remote_test(args)
-        else:
-            run_switching_test(args)
+        run(parse_args())
     except Exception as exc:
         print(f"FAIL {exc}", file=sys.stderr)
         return 1

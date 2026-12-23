@@ -1,81 +1,38 @@
-# 连通性和稳定性测试
+# V3 串口 HIL 连通性测试
 
-本文档记录串口诊断注入测试。它用于补齐“编译/烧录通过不等于实机连通”的验证缺口。
+仅使用刷有 V3 HIL 固件的接收端和遥控器，在无动力台架上运行。先断开动力负载，确认硬件输出已锁定，关闭占用串口的监视器。使用安装了 `hil/requirements.txt` 依赖的 Python，在仓库根目录执行。以下端口仅作示例。
 
-## 测试能力
+## 默认 10 秒
 
-固件支持以下串口诊断命令：
-
-- `DIAG PING`：确认电脑能和设备串口通信。
-- `DIAG STATUS`：读取设备当前诊断状态。
-- 接收端 `DIAG SIMCTRL <throttle> <speedLevel> <buttons> <flags>`：向接收端注入默认 C3 来源的模拟控制数据。
-- 接收端 `DIAG SIMCTRLFROM <c3|s3> <throttle> <speedLevel> <buttons> <flags>`：向接收端注入指定遥控器来源的模拟控制数据，用于多遥控器切换测试。
-- 遥控器 `DIAG SIMSTATUS <rssi> <voltageX100> <speed> <status>`：向遥控器注入模拟接收端状态数据。
-
-## 单遥控器 10 秒连通性
-
-基础版 C3 遥控器当前约定为 `COM5`：
+单遥控器根据 HIL 角色自动识别 C3 或 S3：
 
 ```powershell
 python tools/diagnostics/link_test.py --receiver-port COM4 --remote-port COM5
-```
-
-S3 遥控器当前常用为 `COM3`：
-
-```powershell
 python tools/diagnostics/link_test.py --receiver-port COM4 --remote-port COM3
 ```
 
-默认运行 10 秒。脚本会每秒向接收端和遥控器发送模拟数据，并检查双方 `DIAG STATUS` 保持 `connected=1`。
-
-## 多遥控器主动切换
-
-基础版 C3 在 `remote-a`，S3 在 `remote-b`：
+双遥控器要求 `--remote-a` 为 C3，`--remote-b` 为 S3：
 
 ```powershell
 python tools/diagnostics/link_test.py --receiver-port COM4 --remote-a COM5 --remote-b COM3
 ```
 
-测试流程：
-
-- C3 先成为 active 控制源。
-- S3 发送普通控制包，接收端必须保持 active 为 C3。
-- S3 发送 `CONTROL_FLAG_TAKEOVER_REQUEST`，接收端切换 active 为 S3，并重新经过 3 包稳定门限。
-- 下一轮反向由 C3 接管 S3。
-
-## 30 分钟稳定性
-
-30 分钟测试不会默认触发，必须手动指定：
+## 显式运行 30 分钟
 
 ```powershell
 python tools/diagnostics/link_test.py --receiver-port COM4 --remote-port COM5 --long
-```
-
-多遥控器轮换稳定性同样必须显式指定：
-
-```powershell
 python tools/diagnostics/link_test.py --receiver-port COM4 --remote-a COM5 --remote-b COM3 --long
 ```
 
-等价的自定义长时测试也必须显式允许：
+默认波特率 115200。可用 `--duration` 指定秒数，超过 10 秒需同时指定 `--allow-long`。`--interval` 指定采样周期，默认 1 秒，不是控制帧间隔。
 
-```powershell
-python tools/diagnostics/link_test.py --receiver-port COM4 --remote-port COM5 --duration 1800 --allow-long
-```
+## 每轮检查
 
-## 测试边界
+1. 启动时对各设备发送 `OUTPUTS LOCK` 和 `RESET`，核对角色和锁定状态。全程不解锁硬件。每次读取 `STATUS` 都要求 `outputs_unlocked=false`，接收端 `actual_outputs.pwm=76`，遥控器 `actual_outputs.radio_send=false`。
+2. 每轮重新建立软件授权。以 C3 为例，连续发送三次 `REMOTE CONTROL c3 0 1 0 8`（锁定、回中），再发送一次 `REMOTE CONTROL c3 0 1 0 0`（回中申请授权）。相邻帧间隔不得超过 80 ms。检查 `active_controller`、最后接受的序号、`connected=true`、`drive_enabled=true` 和 `source_locked=false`。这里的授权只针对模拟控制源，硬件仍锁定。
+3. 双机从 C3 开始。另一来源先发一帧普通锁定回中包，原来源及已接受序号必须不变。随后挑战者连发三帧标志为 9 的锁定接管包，再发标志为 0 的回中包，核对新来源和授权。下一轮反向切换。
+4. 电脑向每台遥控器独立发送 `STATUS FRAME <hex>`。按 `include/protocol.h` 打包 47 字节小端 V3 状态帧，含两个 32 位序号、非零模拟会话和 CRC-8。仅本地 HIL 注入忽略 16 字节认证标签，此处填零。检查 `connected=true` 和 `accepted_sequence` 回显。
 
-这个测试证明：
+## 结果边界
 
-- 电脑能同时和接收端、遥控器串口通信。
-- 两端固件都能接收诊断命令。
-- 接收端能处理模拟控制数据并保持连接状态。
-- 遥控器能处理模拟状态数据并保持连接状态。
-- 多遥控器同时存在时，普通包不会自动抢占，必须显式接管。
-
-这个测试不等同于真实 RF 链路测试。真实 ESP-NOW 连通性仍需要观察：
-
-- 接收端真实 `THR/SPD/BTN` 日志随遥控器输入变化。
-- 遥控器 UI/OLED 从 `LOST` 变为 `OK`。
-- 接收端 PWM 随摇杆变化。
-- 遥控器能收到接收端真实电压、速度、RSSI 回包。
+`PASS` 仅表示各轮 USB 串口注入及状态检查通过。默认采样间隔超过接收端 150 ms 控制超时，轮间允许进入失效保护，不代表连续持有授权。双机收到的是独立合成的状态，不是真实主备回传。测试不验证 ESP-NOW 射频连通性、无线认证、丢包率、实际 PWM 波形或负载响应。

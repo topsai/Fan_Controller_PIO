@@ -17,6 +17,7 @@
 #include "diagnostic_protocol.h"
 #include "protocol.h"
 #include "receiver_frame.h"
+#include "radio_keys.h"
 #ifdef FAN_CONTROLLER_HIL
 #include "hil_protocol.h"
 #include "hil_safety.h"
@@ -38,7 +39,6 @@
 // ========== 参数配置 ==========
 #define TELEMETRY_RATE_HZ 20
 #define BATTERY_READ_HZ 5
-#define FAILSAFE_TIMEOUT 2000
 #define LINK_ALERT_INTERVAL 2000
 #define LINK_ALERT_BEEP_MS 200
 #define REMOTE_HORN_MAX_MS 3000
@@ -53,35 +53,6 @@ VescUart VESC;
 uint8_t transmitterMac[] = { 0xAC, 0xEB, 0xE6, 0x44, 0xD5, 0x54 };
 uint8_t s3TransmitterMac[] = { 0x48, 0xCA, 0x43, 0x9A, 0xA9, 0xB0 };
 
-// ========== 数据结构 ==========
-#pragma pack(push, 1)
-
-typedef struct {
-  uint8_t head;
-  uint8_t type;
-  uint8_t version;
-  uint16_t sequence;
-  int16_t rssi;
-  uint16_t voltage;
-  uint8_t motorPWM[4];
-  uint16_t speed;  //速度值（如km/h×10或RPM）
-  uint8_t status;
-  uint8_t crc;
-} StatusPacket;
-
-typedef struct {
-  uint8_t head;
-  uint8_t type;
-  int16_t rssi;
-  uint16_t voltage;
-  uint8_t motorPWM[4];
-  uint16_t speed;
-  uint8_t status;
-  uint8_t checksum;
-} LegacyStatusPacket;
-
-#pragma pack(pop)
-
 // ========== 全局变量 ==========
 hw_timer_t *timer = NULL;
 portMUX_TYPE timerMux = portMUX_INITIALIZER_UNLOCKED;
@@ -91,20 +62,12 @@ volatile bool readBatteryFlag = false;
 volatile uint32_t timerCounter = 0;
 
 volatile bool connected = false;
-volatile uint32_t lastRecvTime = 0;
 volatile int16_t lastRssi = -100;
 
 volatile int16_t throttle = 0;
 volatile int16_t speed = 0;
 volatile uint8_t speedLevel = 1;
 volatile uint8_t buttons = 0;
-uint8_t statusTargetMac[6] = {};
-bool hasStatusTarget = false;
-bool statusTargetUsesLegacyProtocol = false;
-uint16_t lastControlSequence = 0;
-bool hasControlSequence = false;
-uint16_t statusSequence = 0;
-uint8_t stableControlPacketCount = 0;
 uint32_t diagnosticReceivedPackets = 0;
 uint32_t diagnosticLostPackets = 0;
 uint32_t diagnosticFaultCount = 0;
@@ -114,8 +77,7 @@ uint32_t diagnosticLastPacketMs = 0;
 uint32_t diagnosticFailsafeCount = 0;
 ControllerSourceState controllerSource = {};
 
-int16_t smoothedThrottle = 0;
-int16_t lastPwmValue = -1;
+volatile int16_t lastPwmValue = 76;
 // uint8_t motorPWMValues[4] = { 0, 0, 0, 0 };
 float batteryVoltage = 0.0;
 uint16_t batteryVoltageX100 = 0;
@@ -137,7 +99,7 @@ static constexpr uint32_t HIL_OUTPUT_WATCHDOG_MS = 10000;
 HilOutputGate hilOutputGate = hilInitialOutputGate((PWM_MIN + PWM_MAX) / 2);
 char hilLastError[24] = "ok";
 uint32_t hilLastSequence = 0;
-uint8_t hilLastFrame[sizeof(ReceiverControlFrameV2)] = {};
+uint8_t hilLastFrame[sizeof(ControlPacket)] = {};
 size_t hilLastFrameLength = 0;
 uint8_t hilLastFrameMac[6] = {};
 ReceiverFrameResult hilLastFrameResult = RECEIVER_FRAME_BAD_LENGTH;
@@ -147,7 +109,8 @@ int32_t hilVescVoltageX100 = 0;
 int32_t hilVescRpm = 0;
 #endif
 
-const int pwmChannels[] = { 0, 1, 2, 3 };
+// Arduino tone uses channel 0. Channels 0 and 1 share its timer.
+constexpr int SERVO_CHANNEL = 2;
 
 bool isBoundTransmitter(const uint8_t *mac) {
   return memcmp(mac, transmitterMac, 6) == 0 || memcmp(mac, s3TransmitterMac, 6) == 0;
@@ -173,117 +136,135 @@ const uint8_t *macForControllerName(const char *name) {
   return nullptr;
 }
 
-void zeroReceiverOutputForSourceSwitch() {
+struct RadioInput {
+  ControlPacket packet;
+  uint32_t receivedAt;
+  bool s3;
+};
+QueueHandle_t radioInbox = nullptr;
+bool radioReady = false;
+RadioWindow peers[2] = {};
+ReceiverGate gate = {};
+uint32_t lastControlSequence = 0;
+uint32_t statusSequence = 0;
+uint32_t lastChallenge[2] = {};
+
+struct PwmRequest {
+  uint32_t sampledAt;
+  int duty;
+};
+QueueHandle_t pwmQueue = nullptr;
+constexpr int NEUTRAL = (PWM_MIN + PWM_MAX) / 2;
+
+// Only this task writes PWM after startup. A blocked loop cannot renew a command.
+void pwmWorker(void *) {
+  PwmRequest request = {0, NEUTRAL};
+  for (;;) {
+    xQueueReceive(pwmQueue, &request, pdMS_TO_TICKS(5) + 1);
+    if (millis() - request.sampledAt >= CONTROL_TIMEOUT_MS) request.duty = NEUTRAL;
+    ledcWrite(SERVO_CHANNEL, request.duty);
+    lastPwmValue = request.duty;
+  }
+}
+
+void renewSession(bool s3) {
+  uint64_t challenge;
+  do {
+    esp_fill_random(&challenge, sizeof(challenge));
+  } while (!challenge || challenge == peers[s3].session);
+  peers[s3].rotate(challenge);
+  lastChallenge[s3] = millis();
+}
+
+void updateMotors();
+void checkFailsafe();
+
+void disarmReceiver() {
+  gate = {};
+  sourceOutputLocked = true;
   throttle = 0;
   speedLevel = 1;
   buttons = 0;
-  smoothedThrottle = 0;
-  stableControlPacketCount = 0;
-  sourceOutputLocked = true;
+  connected = false;
+  lastControlSequence = 0;
+  updateMotors();
 }
 
-bool activeControllerIsOnline(uint32_t nowMs) {
-  return controllerSource.hasActiveController &&
-         nowMs - controllerSource.lastSeenMs <= FAILSAFE_TIMEOUT &&
-         !failsafeActive;
-}
-
-void applyControlPacketFromSource(
-  const uint8_t *mac,
-  int16_t receivedThrottle,
-  uint8_t receivedSpeedLevel,
-  uint8_t receivedButtons,
-  uint8_t receivedFlags,
-  bool legacyPacket,
-  bool hasSequence,
-  uint16_t receivedSequence
-) {
+// Radio authentication occurs before this boundary. HIL injects locally decoded bytes.
+ReceiverFrameResult processControlFrame(const uint8_t *mac, const uint8_t *data, size_t len, uint32_t receivedAt) {
+  checkFailsafe();
   if (!isBoundTransmitter(mac)) {
-    return;
-  }
-
-  const uint32_t nowMs = millis();
-  releaseActiveControllerIfTimedOut(controllerSource, nowMs, FAILSAFE_TIMEOUT);
-
-  const bool takeoverRequested = !legacyPacket && ((receivedFlags & CONTROL_FLAG_TAKEOVER_REQUEST) != 0);
-  const bool wasActive = controllerSourceIsActive(mac, controllerSource);
-  const bool activeOnline = activeControllerIsOnline(nowMs);
-  if (!controllerSourceAllowsPacket(mac, controllerSource, activeOnline, takeoverRequested)) {
-    diagnosticIgnoredPackets++;
-    return;
-  }
-
-  const bool resetForNewSource = !wasActive || controllerSourceShouldResetForTakeover(mac, controllerSource, takeoverRequested);
-  if (resetForNewSource) {
-    zeroReceiverOutputForSourceSwitch();
-    hasControlSequence = false;
-  }
-
-  if (hasSequence) {
-    if (!protocolSequenceIsFresh(receivedSequence, lastControlSequence, hasControlSequence)) {
-      protocolFault = true;
-      diagnosticFaultCount++;
-      return;
-    }
-    protocolRememberSequence(receivedSequence, lastControlSequence, hasControlSequence);
-  }
-  updateReceiverPacketGapDiagnostics(nowMs, diagnosticLastPacketMs, diagnosticMaxPacketGapMs);
-
-  const bool signalConnectionSuccess = shouldSignalReceiverConnectionSuccess(connected, failsafeActive);
-
-  rememberActiveController(mac, controllerSource, legacyPacket, nowMs);
-  rememberStatusTarget(mac, statusTargetMac, hasStatusTarget);
-  statusTargetUsesLegacyProtocol = legacyPacket;
-  sourceOutputLocked = legacyPacket ? false : (receivedFlags & STATUS_FLAG_OUTPUT_LOCKED) != 0;
-  if (stableControlPacketCount < 3) {
-    stableControlPacketCount++;
-  }
-  if (stableControlPacketCount < 3) {
-    throttle = 0;
-    speedLevel = 1;
-    buttons = 0;
-    lastRecvTime = nowMs;
-    protocolFault = false;
-    return;
-  }
-  throttle = receivedThrottle;
-  speedLevel = receivedSpeedLevel;
-  buttons = receivedButtons;
-  diagnosticReceivedPackets++;
-  lastRecvTime = nowMs;
-  connected = true;
-  failsafeActive = false;
-  protocolFault = false;
-  if (signalConnectionSuccess) {
-    connectionBeepPending = true;
-  }
-
-  digitalWrite(LED_STATUS, !digitalRead(LED_STATUS));
-}
-
-ReceiverFrameResult processControlFrame(const uint8_t *mac, const uint8_t *data, size_t len) {
-  if (!isBoundTransmitter(mac)) {
-    diagnosticIgnoredPackets++;
+    ++diagnosticIgnoredPackets;
     return RECEIVER_FRAME_BAD_HEADER;
   }
-  ReceiverDecodedControl decoded = {};
-  const ReceiverFrameResult result = receiverDecodeControlFrame(data, len, decoded);
+  ControlPacket frame = {};
+  const auto result = receiverDecodeControlFrame(data, len, frame);
   if (result != RECEIVER_FRAME_OK) {
     protocolFault = true;
-    diagnosticFaultCount++;
+    ++diagnosticFaultCount;
     return result;
   }
-  applyControlPacketFromSource(mac,
-                               decoded.throttle,
-                               decoded.speedLevel,
-                               decoded.buttons,
-                               decoded.flags,
-                               decoded.legacy,
-                               decoded.hasSequence,
-                               decoded.sequence);
+  const bool s3 = controllerMacEquals(mac, s3TransmitterMac);
+  if (millis() - receivedAt >= CONTROL_TIMEOUT_MS || frame.session != peers[s3].session) {
+    ++diagnosticIgnoredPackets;
+    return RECEIVER_FRAME_BAD_SESSION;
+  }
+  if (!peers[s3].take(frame.session, frame.sequence)) {
+    ++diagnosticIgnoredPackets;
+    return RECEIVER_FRAME_STALE;
+  }
+  const bool locked = frame.flags & STATUS_FLAG_OUTPUT_LOCKED;
+  const bool takeover = frame.flags & CONTROL_FLAG_TAKEOVER_REQUEST;
+  const bool active = controllerSourceIsActive(mac, controllerSource);
+  if ((locked && frame.throttle) || (takeover && !locked)) {
+    if (active) {
+      disarmReceiver();
+      renewSession(s3);
+      failsafeActive = true;
+    }
+    protocolFault = true;
+    ++diagnosticFaultCount;
+    return RECEIVER_FRAME_BAD_FIELDS;
+  }
+  if (!active) {
+    if (!locked || (controllerSource.hasActiveController && !takeover)) {
+      ++diagnosticIgnoredPackets;
+      return RECEIVER_FRAME_IGNORED;
+    }
+    disarmReceiver();
+    if (controllerSource.hasActiveController) renewSession(!s3);
+  }
+  const bool wasConnected = connected;
+  rememberActiveController(mac, controllerSource, false, receivedAt);
+  gate.accept(receivedAt, frame.throttle, frame.flags);
+  lastControlSequence = frame.sequence;
+  sourceOutputLocked = !gate.driveAllowed(millis());
+  throttle = sourceOutputLocked ? 0 : frame.throttle;
+  speedLevel = frame.speedLevel;
+  buttons = gate.stable == 3 ? frame.buttons : 0;
+  connected = gate.stable == 3;
+  if (connected && !wasConnected) connectionBeepPending = true;
+  failsafeActive = false;
+  protocolFault = false;
+  updateReceiverPacketGapDiagnostics(receivedAt, diagnosticLastPacketMs, diagnosticMaxPacketGapMs);
+  ++diagnosticReceivedPackets;
+  updateMotors();
+  digitalWrite(LED_STATUS, !digitalRead(LED_STATUS));
   return RECEIVER_FRAME_OK;
 }
 
+void drainRadio() {
+  RadioInput input;
+  for (int i=0; radioInbox && i<8 && xQueueReceive(radioInbox, &input, 0); ++i) {
+    if (!radioVerify(input.packet, input.s3)) {
+      ++diagnosticFaultCount;
+      continue;
+    }
+    processControlFrame(input.s3 ? s3TransmitterMac : transmitterMac,
+                        reinterpret_cast<const uint8_t *>(&input.packet),
+                        sizeof(input.packet), input.receivedAt);
+  }
+}
 // ========== 硬件定时器中断 ==========
 void IRAM_ATTR onTimer() {
   portENTER_CRITICAL_ISR(&timerMux);
@@ -323,15 +304,8 @@ void stopBuzzer() {
 
 // ========== 初始化 ==========
 void setupPins() {
-  // for (int i = 0; i < 4; i++) {
-  //   ledcSetup(pwmChannels[i], PWM_FREQ, PWM_RES);
-  // }
-  // ledcAttachPin(PWM_OUT_1, pwmChannels[0]);
-  // ledcAttachPin(PWM_OUT_2, pwmChannels[1]);
-  // ledcAttachPin(PWM_OUT_3, pwmChannels[2]);
-  // ledcAttachPin(PWM_OUT_4, pwmChannels[3]);
-  ledcSetup(pwmChannels[0], PWM_FREQ, PWM_RES);
-  ledcAttachPin(PWM_OUT_1, pwmChannels[0]);
+  ledcSetup(SERVO_CHANNEL, PWM_FREQ, PWM_RES);
+  ledcAttachPin(PWM_OUT_1, SERVO_CHANNEL);
 
   pinMode(LED_STATUS, OUTPUT);
   digitalWrite(LED_STATUS, LOW);
@@ -358,7 +332,7 @@ void setupESPNOW() {
   esp_now_peer_info_t peer = {};
   memcpy(peer.peer_addr, transmitterMac, 6);
   peer.channel = ESPNOW_CHANNEL;
-  peer.encrypt = false;
+  if (!configureRadioPeer(peer, false)) return;
 
   if (esp_now_add_peer(&peer) != ESP_OK) {
     Serial.println("添加发射器失败！");
@@ -368,29 +342,25 @@ void setupESPNOW() {
   esp_now_peer_info_t s3Peer = {};
   memcpy(s3Peer.peer_addr, s3TransmitterMac, 6);
   s3Peer.channel = ESPNOW_CHANNEL;
-  s3Peer.encrypt = false;
+  if (!configureRadioPeer(s3Peer, true)) return;
   esp_now_del_peer(s3TransmitterMac);
   if (esp_now_add_peer(&s3Peer) != ESP_OK) {
     Serial.println("添加S3发射器失败！");
+    return;
   }
   Serial.println("发射器配对成功");
 
-  // 接收回调
-  esp_now_register_recv_cb([](const uint8_t *mac, const uint8_t *data, int len) {
-    // Serial.printf("收到数据！len=%d, mac=%02X:%02X:%02X:%02X:%02X:%02X\n",
-    //               len, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-    // MAC过滤：只接受绑定的发射器
-    if (!isBoundTransmitter(mac)) {
-      return;
-    }
-    // // 使用底层API获取RSSI
-    wifi_ap_record_t ap_info;
-    esp_wifi_sta_get_ap_info(&ap_info);
-    lastRssi = ap_info.rssi;  // 这个方法更可靠
-
-    processControlFrame(mac, data, static_cast<size_t>(len));
-    lastRssi = WiFi.RSSI();
-  });
+  radioInbox = xQueueCreate(12, sizeof(RadioInput));
+  if (!radioInbox || !pwmQueue) return;
+  if (esp_now_register_recv_cb([](const uint8_t *mac, const uint8_t *data, int len) {
+    if (!isBoundTransmitter(mac) || len != sizeof(ControlPacket)) return;
+    RadioInput input = {};
+    input.s3 = controllerMacEquals(mac, s3TransmitterMac);
+    input.receivedAt = millis();
+    memcpy(&input.packet, data, sizeof(input.packet));
+    xQueueSend(radioInbox, &input, 0);
+  }) != ESP_OK) return;
+  radioReady = true;
 
   // 发送回调
   esp_now_register_send_cb([](const uint8_t *, esp_now_send_status_t) {});
@@ -407,43 +377,17 @@ void setupTimer() {
 
 // ========== 电机控制 ==========
 void updateMotors() {
-  // int maxThrottle = 1000;
-  // switch (speedLevel) {
-  //   case 1: maxThrottle = 500; break;
-  //   case 2: maxThrottle = 750; break;
-  //   case 3: maxThrottle = 1000; break;
-  // }
-
-  // int limitedThrottle = constrain(throttle, -maxThrottle, maxThrottle);
-  // int pwmValue = map(limitedThrottle, -1000, 1000, PWM_MIN, PWM_MAX);
-
-  // for (int i = 0; i < 4; i++) {
-  //   ledcWrite(pwmChannels[i], pwmValue);
-  //   motorPWMValues[i] = map(pwmValue, PWM_MIN, PWM_MAX, 0, 255);
-  // }
-
-  // static uint32_t lastPrint = 0;
-  // if (millis() - lastPrint > 1000) {
-  //   lastPrint = millis();
-  //   Serial.printf("THR:%4d SPD:%d BTN:%02X %s\n",
-  //                 limitedThrottle, speedLevel, buttons,
-  //                 failsafeActive ? "[FAILSAFE]" : "");
-  // }
-
-
-  int limitedThrottle = constrainedThrottle(throttle, speedLevel);
-  int pwmValue = pwmDutyForThrottle(throttle, speedLevel, PWM_MIN, PWM_MAX);
+  const int demand = sourceOutputLocked || !gate.driveAllowed(millis()) ? 0 : throttle;
+  int limitedThrottle = constrainedThrottle(demand, speedLevel);
+  int pwmValue = pwmDutyForThrottle(demand, speedLevel, PWM_MIN, PWM_MAX);
 
   // 仅输出到 GPIO4 (VESC servo)
 #ifdef FAN_CONTROLLER_HIL
   hilSetExpectedPwm(hilOutputGate, pwmValue);
   pwmValue = hilActualPwm(hilOutputGate);
 #endif
-  ledcWrite(pwmChannels[0], pwmValue);
-  lastPwmValue = pwmValue;
-  // motorPWMValues[0] = map(pwmValue, PWM_MIN, PWM_MAX, 0, 255);
-  
-  
+  const PwmRequest request = {gate.last, pwmValue};
+  if (pwmQueue) xQueueOverwrite(pwmQueue, &request);
   static uint32_t lastPrint = 0;
   if (millis() - lastPrint > 1000) {
     lastPrint = millis();
@@ -457,35 +401,25 @@ void updateMotors() {
 
 // ========== 失控保护 ==========
 void checkFailsafe() {
-  if (millis() - lastRecvTime > FAILSAFE_TIMEOUT && !failsafeActive) {
-    ReceiverControlState safeState = {
-      throttle,
-      speedLevel,
-      buttons,
-      connected,
-      failsafeActive,
-    };
-    applyReceiverFailsafe(safeState);
-    throttle = safeState.throttle;
-    speedLevel = safeState.speedLevel;
-    buttons = safeState.buttons;
-    connected = safeState.connected;
-    failsafeActive = safeState.failsafeActive;
-    stableControlPacketCount = 0;
+  const uint32_t now = millis();
+  for (int i=0; i<2; ++i) {
+    const bool owner = controllerSourceIsActive(i ? s3TransmitterMac : transmitterMac, controllerSource);
+    if (!owner && now - lastChallenge[i] >= SOURCE_RETENTION_MS) renewSession(i);
+  }
+  if (!controllerSource.hasActiveController) return;
+  const uint32_t age = now - controllerSource.lastSeenMs;
+  if (age >= CONTROL_TIMEOUT_MS && !failsafeActive) {
+    disarmReceiver();
+    renewSession(controllerMacEquals(controllerSource.activeMac, s3TransmitterMac));
+    failsafeActive = true;
+    ++diagnosticFailsafeCount;
+  }
+  if (age >= SOURCE_RETENTION_MS) {
     controllerSource.hasActiveController = false;
-    hasControlSequence = false;
-    sourceOutputLocked = true;
-    failsafeBeepUntil = millis() + 1000;
-    diagnosticFailsafeCount++;
-    Serial.println("失控保护启动！");
-    beep(BEEP_FREQ_FAILSAFE, 1000);
-    // for (int i = 0; i < 5; i++) {
-    //   beep(100);
-    //   delay(100);
-    // }
+    renewSession(false);
+    renewSession(true);
   }
 }
-
 void updateLinkAlert() {
   if (shouldEmitReceiverLinkAlert(connected, failsafeActive, millis(), lastLinkAlertTime, linkAlertHasFired, LINK_ALERT_INTERVAL)) {
     Serial.println("遥控器未连接，接收端提示音");
@@ -545,40 +479,30 @@ void readBattery() {
 
 // ========== 回传数据 ==========
 void sendTelemetry() {
-  // lastRssi = WiFi.RSSI();
-  if (!hasStatusTarget) {
-    return;
-  }
-  if (statusTargetUsesLegacyProtocol) {
-    LegacyStatusPacket pkt = {};
+  if (!radioReady) return;
+  for (int i=0; i<2; ++i) {
+    const auto *target = i ? s3TransmitterMac : transmitterMac;
+    const bool active = controllerSourceIsActive(target, controllerSource);
+    StatusPacket pkt = {};
     pkt.head = STATUS_PACKET_HEAD;
     pkt.type = STATUS_PACKET_TYPE;
+    pkt.version = STATUS_PROTOCOL_VERSION;
+    pkt.sequence = statusSequence;
+    pkt.session = peers[i].session;
+    pkt.acceptedSequence = active ? lastControlSequence : 0;
     pkt.rssi = lastRssi;
     pkt.voltage = batteryVoltageX100;
     pkt.motorPWM[0] = (uint8_t)clampInt(mapLong(lastPwmValue, PWM_MIN, PWM_MAX, 0, 255), 0, 255);
     pkt.speed = speed;
-    pkt.status = failsafeActive ? STATUS_FLAG_FAILSAFE : 0;
-    pkt.checksum = protocolLegacyChecksum((const uint8_t *)&pkt, sizeof(LegacyStatusPacket));
-    esp_now_send(statusTargetMac, (uint8_t *)&pkt, sizeof(pkt));
-    return;
+    pkt.status = (failsafeActive ? STATUS_FLAG_FAILSAFE : 0) |
+                 (vescTelemetryValid ? STATUS_FLAG_VESC_VALID : 0) |
+                 (protocolFault ? STATUS_FLAG_PROTOCOL_FAULT : 0) |
+                 (!active || sourceOutputLocked ? STATUS_FLAG_OUTPUT_LOCKED : 0) |
+                 (!active ? STATUS_FLAG_STANDBY : 0);
+    pkt.crc = protocolCrc8(reinterpret_cast<const uint8_t *>(&pkt), offsetof(StatusPacket, crc));
+    if (radioSign(pkt, i)) esp_now_send(target, (uint8_t *)&pkt, sizeof(pkt));
   }
-
-  StatusPacket pkt = {};
-  pkt.head = STATUS_PACKET_HEAD;
-  pkt.type = STATUS_PACKET_TYPE;
-  pkt.version = STATUS_PROTOCOL_VERSION;
-  pkt.sequence = statusSequence++;
-  pkt.rssi = lastRssi;
-  pkt.voltage = batteryVoltageX100;
-  pkt.motorPWM[0] = (uint8_t)clampInt(mapLong(lastPwmValue, PWM_MIN, PWM_MAX, 0, 255), 0, 255);
-  pkt.speed = speed;  // ← 新增：示例：0-100km/h
-  pkt.status = (failsafeActive ? STATUS_FLAG_FAILSAFE : 0) |
-               (vescTelemetryValid ? STATUS_FLAG_VESC_VALID : 0) |
-               (protocolFault ? STATUS_FLAG_PROTOCOL_FAULT : 0) |
-               (sourceOutputLocked ? STATUS_FLAG_OUTPUT_LOCKED : 0);
-  pkt.crc = protocolCrc8((const uint8_t *)&pkt, sizeof(StatusPacket) - 1);
-
-  esp_now_send(statusTargetMac, (uint8_t *)&pkt, sizeof(pkt));
+  ++statusSequence;
 }
 
 void printDiagnosticStatus() {
@@ -600,66 +524,13 @@ void printDiagnosticStatus() {
 
 void handleDiagnosticCommand(const String &line) {
   if (line == "DIAG PING") {
-    Serial.println("DIAG PONG role=receiver protocol=2 legacy=1");
+    Serial.println("DIAG PONG role=receiver protocol=3 legacy=0");
     return;
   }
   if (line == "DIAG STATUS") {
     printDiagnosticStatus();
     return;
   }
-#ifdef FAN_CONTROLLER_HIL
-  if (line.startsWith("DIAG SIMCTRL ")) {
-    int throttleValue = 0;
-    int speedValue = 1;
-    int buttonValue = 0;
-    int flagValue = 0;
-    if (sscanf(line.c_str(), "DIAG SIMCTRL %d %d %d %d", &throttleValue, &speedValue, &buttonValue, &flagValue) != 4) {
-      Serial.println("DIAG ERR simctrl");
-      diagnosticFaultCount++;
-      return;
-    }
-    for (uint8_t i = 0; i < 3; i++) {
-      applyControlPacketFromSource(transmitterMac,
-                                   (int16_t)clampInt(throttleValue, -1000, 1000),
-                                   (uint8_t)clampInt(speedValue, 1, 3),
-                                   (uint8_t)clampInt(buttonValue, 0, 255),
-                                   (uint8_t)clampInt(flagValue, 0, 255),
-                                   false,
-                                   false,
-                                   0);
-    }
-    Serial.println("DIAG OK simctrl");
-    return;
-  }
-  if (line.startsWith("DIAG SIMCTRLFROM ")) {
-    char sourceName[20] = {};
-    int throttleValue = 0;
-    int speedValue = 1;
-    int buttonValue = 0;
-    int flagValue = 0;
-    if (sscanf(line.c_str(), "DIAG SIMCTRLFROM %19s %d %d %d %d", sourceName, &throttleValue, &speedValue, &buttonValue, &flagValue) != 5) {
-      Serial.println("DIAG ERR simctrlfrom");
-      diagnosticFaultCount++;
-      return;
-    }
-    const uint8_t *sourceMac = macForControllerName(sourceName);
-    if (sourceMac == nullptr) {
-      Serial.println("DIAG ERR source");
-      diagnosticFaultCount++;
-      return;
-    }
-    applyControlPacketFromSource(sourceMac,
-                                 (int16_t)clampInt(throttleValue, -1000, 1000),
-                                 (uint8_t)clampInt(speedValue, 1, 3),
-                                 (uint8_t)clampInt(buttonValue, 0, 255),
-                                 (uint8_t)clampInt(flagValue, 0, 255),
-                                 false,
-                                 false,
-                                 0);
-    Serial.println("DIAG OK simctrlfrom");
-    return;
-  }
-#endif
   if (line.length() > 0) {
     Serial.println("DIAG ERR unknown");
     diagnosticFaultCount++;
@@ -668,7 +539,7 @@ void handleDiagnosticCommand(const String &line) {
 
 void updateDiagnosticSerial() {
   static String line;
-  while (Serial.available() > 0) {
+  for (int budget=192; budget && Serial.available() > 0; --budget) {
     const char c = (char)Serial.read();
     if (c == '\r') {
       continue;
@@ -717,14 +588,16 @@ void rememberHilFrame(const uint8_t *mac, const uint8_t *data, size_t length, Re
 }
 
 ReceiverFrameResult injectHilFrame(const uint8_t *mac, const uint8_t *data, size_t length) {
-  const ReceiverFrameResult result = processControlFrame(mac, data, length);
+  const ReceiverFrameResult result = processControlFrame(mac, data, length, millis());
   rememberHilFrame(mac, data, length, result);
   return result;
 }
 
 void sendHilStatus(uint32_t sequence) {
+  checkFailsafe();
+  updateMotors();
   const int16_t expectedPwm = hilOutputGate.expectedPwm;
-  const int16_t actualPwm = hilActualPwm(hilOutputGate);
+  const int16_t actualPwm = lastPwmValue;
   const bool expectedBuzzer = updateRemoteHorn() || millis() < buzzerHoldUntil;
   Serial.printf("{\"type\":\"status\",\"sequence\":%lu,\"ok\":true,"
                 "\"firmware\":\"fan-controller-receiver\",\"protocol\":%u,\"role\":\"receiver\","
@@ -738,7 +611,12 @@ void sendHilStatus(uint32_t sequence) {
                 hilOutputGate.unlocked ? static_cast<unsigned long>(HIL_OUTPUT_WATCHDOG_MS - min(static_cast<uint32_t>(millis() - hilOutputGate.lastCommandAt), HIL_OUTPUT_WATCHDOG_MS)) : 0UL,
                 connected ? "true" : "false", failsafeActive ? "true" : "false", protocolFault ? "true" : "false",
                 controllerSource.hasActiveController ? controllerNameForMac(controllerSource.activeMac) : "none",
-                stableControlPacketCount);
+                gate.stable);
+  Serial.printf("\"radio_protocol\":3,\"drive_enabled\":%s,\"source_locked\":%s,\"radio_ready\":%s,",
+                gate.driveAllowed(millis()) ? "true" : "false", sourceOutputLocked ? "true" : "false",
+                radioReady ? "true" : "false");
+  Serial.printf("\"c3_session\":\"%llu\",\"s3_session\":\"%llu\",",
+                (unsigned long long)peers[0].session, (unsigned long long)peers[1].session);
   Serial.printf("\"remote\":{\"frame_length\":%u,\"frame_result\":%u,\"sequence\":%u,"
                 "\"throttle\":%d,\"speed_level\":%u,\"buttons\":%u},",
                 static_cast<unsigned>(hilLastFrameLength), static_cast<unsigned>(hilLastFrameResult),
@@ -764,10 +642,11 @@ void resetHilReceiverState() {
   connected = false;
   failsafeActive = true;
   protocolFault = false;
-  stableControlPacketCount = 0;
+  gate = {};
   controllerSource = {};
-  hasControlSequence = false;
-  hasStatusTarget = false;
+  lastControlSequence = 0;
+  renewSession(false);
+  renewSession(true);
   sourceOutputLocked = true;
   hilOutputGate = hilInitialOutputGate((PWM_MIN + PWM_MAX) / 2);
   hilLastFrameLength = 0;
@@ -780,7 +659,12 @@ void resetHilReceiverState() {
 void handleHilCommand(const HilCommand &command) {
   hilLastSequence = command.sequence;
   strcpy(hilLastError, "ok");
-  hilOutputGate.lastCommandAt = millis();
+  const uint32_t commandAt = millis();
+  if (hilApplyOutputWatchdog(hilOutputGate, commandAt, HIL_OUTPUT_WATCHDOG_MS)) {
+    updateMotors();
+    noTone(BUZZER_PIN);
+  }
+  hilOutputGate.lastCommandAt = commandAt;
   switch (command.type) {
     case HIL_COMMAND_PING:
       sendHilAck(command.sequence, true);
@@ -795,6 +679,10 @@ void handleHilCommand(const HilCommand &command) {
       sendHilAck(command.sequence, true);
       return;
     case HIL_COMMAND_OUTPUTS_UNLOCK:
+      if (gate.armed || throttle || buttons || !pwmQueue) {
+        sendHilAck(command.sequence, false, "busy");
+        return;
+      }
       hilSetOutputsUnlocked(hilOutputGate, true, millis());
       updateMotors();
       sendHilAck(command.sequence, true);
@@ -807,18 +695,19 @@ void handleHilCommand(const HilCommand &command) {
         sendHilAck(command.sequence, false, "invalid_argument");
         return;
       }
-      ReceiverControlFrameV2 frame = {};
+      ControlPacket frame = {};
       frame.head = CONTROL_PACKET_HEAD;
       frame.type = CONTROL_PACKET_TYPE;
       frame.version = CONTROL_PROTOCOL_VERSION;
-      frame.sequence = static_cast<uint16_t>(command.sequence);
+      frame.sequence = command.sequence;
+      frame.session = peers[controllerMacEquals(mac, s3TransmitterMac)].session;
       frame.throttle = static_cast<int16_t>(command.values[0]);
       frame.speedLevel = static_cast<uint8_t>(command.values[1]);
       frame.buttons = static_cast<uint8_t>(command.values[2]);
       frame.flags = static_cast<uint8_t>(command.values[3]);
-      frame.crc = protocolCrc8(reinterpret_cast<const uint8_t *>(&frame), sizeof(frame) - 1);
+      frame.crc = protocolCrc8(reinterpret_cast<const uint8_t *>(&frame), offsetof(ControlPacket, crc));
       const ReceiverFrameResult result = injectHilFrame(mac, reinterpret_cast<const uint8_t *>(&frame), sizeof(frame));
-      if (result != RECEIVER_FRAME_OK) {
+      if (result != RECEIVER_FRAME_OK && result != RECEIVER_FRAME_IGNORED) {
         sendHilAck(command.sequence, false, "invalid_argument");
         return;
       }
@@ -827,7 +716,7 @@ void handleHilCommand(const HilCommand &command) {
     }
     case HIL_COMMAND_REMOTE_FRAME: {
       const uint8_t *mac = macForControllerName(command.text);
-      uint8_t bytes[sizeof(ReceiverControlFrameV2)] = {};
+      uint8_t bytes[sizeof(ControlPacket)] = {};
       size_t length = 0;
       if (mac == nullptr || !hilDecodeHex(command.data, bytes, sizeof(bytes), length)) {
         sendHilAck(command.sequence, false, "invalid_argument");
@@ -853,20 +742,27 @@ void handleHilCommand(const HilCommand &command) {
       const uint8_t *sourceMac = macForControllerName(command.text);
       uint8_t unknownMac[6] = {1, 2, 3, 4, 5, 6};
       if (sourceMac == nullptr) { sendHilAck(command.sequence, false, "invalid_argument"); return; }
-      ReceiverControlFrameV2 frame = {};
+      ControlPacket frame = {};
       frame.head = CONTROL_PACKET_HEAD;
       frame.type = CONTROL_PACKET_TYPE;
       frame.version = CONTROL_PROTOCOL_VERSION;
-      frame.sequence = static_cast<uint16_t>(command.sequence);
+      frame.sequence = command.sequence;
+      frame.session = peers[controllerMacEquals(sourceMac, s3TransmitterMac)].session;
       frame.speedLevel = 1;
-      frame.crc = protocolCrc8(reinterpret_cast<const uint8_t *>(&frame), sizeof(frame) - 1);
+      frame.crc = protocolCrc8(reinterpret_cast<const uint8_t *>(&frame), offsetof(ControlPacket, crc));
       const uint8_t *mac = sourceMac;
       size_t length = sizeof(frame);
       if (strcmp(command.data, "crc") == 0) frame.crc ^= 0xFF;
       else if (strcmp(command.data, "unknown_address") == 0) mac = unknownMac;
-      else if (strcmp(command.data, "unknown_command") == 0) { frame.type = 0x7F; frame.crc = protocolCrc8(reinterpret_cast<const uint8_t *>(&frame), sizeof(frame) - 1); }
+      else if (strcmp(command.data, "unknown_command") == 0) { frame.type = 0x7F; frame.crc = protocolCrc8(reinterpret_cast<const uint8_t *>(&frame), offsetof(ControlPacket, crc)); }
       else if (strcmp(command.data, "truncated") == 0) length -= 2;
-      else if (strcmp(command.data, "stale") == 0) frame.sequence = lastControlSequence;
+      else if (strcmp(command.data, "stale") == 0) {
+        frame.sequence = lastControlSequence;
+        frame.crc = protocolCrc8(reinterpret_cast<const uint8_t *>(&frame), offsetof(ControlPacket, crc));
+      } else if (strcmp(command.data, "session") == 0) {
+        frame.session ^= 1;
+        frame.crc = protocolCrc8(reinterpret_cast<const uint8_t *>(&frame), offsetof(ControlPacket, crc));
+      }
       else { sendHilAck(command.sequence, false, "invalid_argument"); return; }
       injectHilFrame(mac, reinterpret_cast<const uint8_t *>(&frame), length);
       sendHilAck(command.sequence, true);
@@ -918,14 +814,14 @@ void pollHilSerial() {
   static char line[HIL_MAX_LINE_LENGTH] = {};
   static size_t length = 0;
   static bool discarding = false;
-  while (Serial.available() > 0) {
+  for (int budget=192; budget && Serial.available() > 0; --budget) {
     const char value = static_cast<char>(Serial.read());
     if (value == '\r') continue;
     if (value == '\n') {
       if (discarding) {
         discarding = false;
         length = 0;
-        sendHilAck(0, false, "line_too_long");
+        sendHilAck(hilOverflowSequence(line), false, "line_too_long");
         continue;
       }
       if (length == 0) { sendHilAck(0, false, "empty"); continue; }
@@ -958,6 +854,26 @@ void pollHilSerial() {
 
 
 // ========== 主程序 ==========
+struct VescSample {
+  bool valid;
+  uint16_t voltage;
+  int16_t speed;
+};
+QueueHandle_t vescSamples = nullptr;
+
+void vescWorker(void *) {
+  for (;;) {
+    delay(1000);
+    VescSample sample = {};
+    sample.valid = VESC.getVescValues();
+    if (sample.valid) {
+      sample.voltage = VESC.data.inpVoltage * 100;
+      sample.speed = VESC.data.rpm * 0.00207;
+    }
+    xQueueOverwrite(vescSamples, &sample);
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   delay(1000);
@@ -967,7 +883,20 @@ void setup() {
   Serial.println("=================================");
 
   setupPins();
+  ledcWrite(SERVO_CHANNEL, NEUTRAL);
+  pwmQueue = xQueueCreate(1, sizeof(PwmRequest));
+  if (pwmQueue && xTaskCreate(pwmWorker, "servo", 3072, nullptr, 5, nullptr) != pdPASS) {
+    vQueueDelete(pwmQueue);
+    pwmQueue = nullptr;
+  }
+#ifdef FAN_CONTROLLER_HIL
+  // Serial injection is isolated from controllers operating nearby.
+  WiFi.mode(WIFI_STA);
+#else
   setupESPNOW();
+#endif
+  renewSession(false);
+  renewSession(true);
   setupTimer();
 
   beep(BEEP_FREQ_STARTUP, 100);
@@ -985,16 +914,21 @@ void setup() {
   Serial.println();
   Serial1.begin(115200, SERIAL_8N1, 7, 6);
   VESC.setSerialPort(&Serial1);
+  vescSamples = xQueueCreate(1, sizeof(VescSample));
+  if (vescSamples && xTaskCreate(vescWorker, "vesc", 4096, nullptr, 1, nullptr) != pdPASS) {
+    vQueueDelete(vescSamples);
+    vescSamples = nullptr;
+  }
 }
 
 void loop() {
-  static uint32_t lastVescRead = 0;
 #ifdef FAN_CONTROLLER_HIL
   pollHilSerial();
 #else
   updateDiagnosticSerial();
 #endif
   checkFailsafe();
+  drainRadio();
   updateLinkAlert();
   updateConnectionBeep();
   updateMotors();
@@ -1039,53 +973,16 @@ void loop() {
     }
   }
 
-  if (millis() - lastVescRead > 1000) {
-    lastVescRead = millis();
+  VescSample sample;
+  if (vescSamples && xQueueReceive(vescSamples, &sample, 0)) {
 #ifdef FAN_CONTROLLER_HIL
-    if (hilVescMode == HIL_VESC_VALUE) {
-      vescTelemetryValid = true;
-      batteryVoltageX100 = static_cast<uint16_t>(hilVescVoltageX100);
-      speed = static_cast<int16_t>(hilVescRpm * 0.00207f);
-    } else if (hilVescMode == HIL_VESC_FAULT) {
-      vescTelemetryValid = false;
-    } else
+    if (hilVescMode == HIL_VESC_PHYSICAL)
 #endif
-    if (VESC.getVescValues()) {
-      vescTelemetryValid = true;
-      // Serial.println("======== VESC 数据 ========");
-      // Serial.print("输入电压: ");
-      // Serial.print(VESC.data.inpVoltage);
-      batteryVoltageX100 = VESC.data.inpVoltage * 100;
-      // Serial.println(" V");
-      // Serial.print("电机电流: ");
-      // Serial.print(VESC.data.avgMotorCurrent);
-      // Serial.println(" A");
-      // Serial.print("电池电流: ");
-      // Serial.print(VESC.data.avgInputCurrent);
-      // Serial.println(" A");
-      // Serial.print("转速:     ");
-      // Serial.print(VESC.data.rpm);
-      // Serial.println(" eRPM");
-      speed = VESC.data.rpm * 0.00207;
-      // Serial.print("占空比:   ");
-      // Serial.print(VESC.data.dutyCycleNow * 100);
-      // Serial.println(" %");
-      // Serial.print("MOS温度:  ");
-      // Serial.print(VESC.data.tempMosfet);
-      // Serial.println(" °C");
-      // Serial.print("电机温度: ");
-      // Serial.print(VESC.data.tempMotor);
-      // Serial.println(" °C");
-      // Serial.print("累计耗电: ");
-      // Serial.print(VESC.data.ampHours);
-      // Serial.println(" Ah");
-      // Serial.println();
-    } else {
-      vescTelemetryValid = false;
-      Serial.println("❌ 读取 VESC 失败，请检查：接线、波特率、共地、IO6/IO7 是否可用");
+    {
+      vescTelemetryValid = sample.valid;
+      batteryVoltageX100 = sample.voltage;
+      speed = sample.speed;
     }
   }
-
-
   delay(1);
 }

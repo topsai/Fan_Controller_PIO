@@ -10,6 +10,9 @@
     {"command": "BUTTON 1 CLICK"},
     {"wait_seconds": 0.15},
     {"command": "STATUS", "expect": {"settings_mode": true}},
+    {"command": "BUTTON 1 CLICK"},
+    {"wait_seconds": 0.2},
+    {"command": "STATUS", "expect": {"settings_mode": false, "drive_enabled": false}},
     {"command": "INPUT JOYSTICK PHYSICAL"},
     {"command": "INPUT SPEED PHYSICAL"}
   ]

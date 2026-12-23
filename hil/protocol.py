@@ -1,6 +1,7 @@
 """Line-oriented HIL protocol client."""
 
 import json
+import threading
 
 
 class ProtocolError(RuntimeError):
@@ -17,10 +18,17 @@ class HilCommandError(ProtocolError):
 class HilClient:
     def __init__(self, transport):
         self.transport = transport
+        self.lock = threading.RLock()
         self.sequence = 0
         self.on_exchange = None
 
     def command(self, command, timeout=2.0):
+        if not command.isascii() or any(ord(c) < 32 and c != "\t" for c in command):
+            raise ProtocolError("expected one ASCII command")
+        with self.lock:
+            return self._command(command, timeout)
+
+    def _command(self, command, timeout):
         self.sequence += 1
         request = f"HIL {self.sequence} {command}"
         raw = self.transport.exchange(request, timeout=timeout)

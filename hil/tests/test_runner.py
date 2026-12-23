@@ -14,6 +14,8 @@ class FakeClient:
 
     def command(self, command, timeout=2.0):
         self.commands.append(command)
+        if command == 'OUTPUTS LOCK':
+            return {'type': 'ack', 'ok': True}
         if self.responses:
             response = self.responses.pop(0)
             if isinstance(response, Exception):
@@ -54,6 +56,22 @@ class ScenarioRunnerTest(unittest.TestCase):
             result = ScenarioRunner(client).run(scenario, Path(directory))
         self.assertFalse(result["passed"])
         self.assertNotIn("OUTPUTS UNLOCK", client.commands)
+
+    def test_unlock_cannot_bypass_confirmation_with_whitespace(self):
+        client = FakeClient()
+        with tempfile.TemporaryDirectory() as directory:
+            result = ScenarioRunner(client).run(
+                {"name": "locked", "version": 1, "steps": [{"command": "OUTPUTS   UNLOCK"}]},
+                directory)
+        self.assertFalse(result["passed"])
+        self.assertEqual(["OUTPUTS LOCK", "OUTPUTS LOCK"], client.commands)
+
+    def test_locks_before_first_injection(self):
+        client = FakeClient()
+        with tempfile.TemporaryDirectory() as directory:
+            ScenarioRunner(client).run(
+                {"name": "safe", "version": 1, "steps": [{"command": "INPUT JOYSTICK 0"}]}, directory)
+        self.assertEqual(["OUTPUTS LOCK", "INPUT JOYSTICK 0", "OUTPUTS LOCK"], client.commands)
 
     def test_expected_firmware_error_counts_as_pass(self):
         client = FakeClient([HilCommandError("unknown_command", {"ok": False, "error": "unknown_command"})])

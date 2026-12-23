@@ -24,7 +24,7 @@ void test_pwm_mapping_uses_vesc_servo_range() {
 void test_pwm_mapping_applies_speed_level_limits() {
   TEST_ASSERT_EQUAL_INT(89, pwmDutyForThrottle(1000, 1, 51, 102));
   TEST_ASSERT_EQUAL_INT(95, pwmDutyForThrottle(1000, 2, 51, 102));
-  TEST_ASSERT_EQUAL_INT(63, pwmDutyForThrottle(-1000, 1, 51, 102));
+  TEST_ASSERT_EQUAL_INT(51, pwmDutyForThrottle(-1000, 1, 51, 102));
 }
 
 void test_pwm_mapping_defaults_invalid_speed_level_to_level_1() {
@@ -304,7 +304,7 @@ void test_s3_lvgl_display_dma_is_enabled() {
 }
 
 void test_s3_espnow_link_uses_stable_radio_profile() {
-  TEST_ASSERT_TRUE(S3_ESPNOW_STATUS_TIMEOUT_MS >= 1000);
+  TEST_ASSERT_EQUAL(500, S3_ESPNOW_STATUS_TIMEOUT_MS);
   TEST_ASSERT_EQUAL_UINT16(60, S3_ESPNOW_TX_POWER_DBM_X4);
   TEST_ASSERT_TRUE(S3_ESPNOW_CONTROL_TASK_ENABLED);
 }
@@ -363,6 +363,8 @@ void test_button_short_press_and_long_press_are_distinct() {
   TEST_ASSERT_EQUAL_INT(BUTTON_PRESS_NONE, buttonLongPressUpdate(true, 7999, 3000, state));
   TEST_ASSERT_EQUAL_INT(BUTTON_PRESS_LONG, buttonLongPressUpdate(true, 8000, 3000, state));
   TEST_ASSERT_EQUAL_INT(BUTTON_PRESS_NONE, buttonLongPressUpdate(false, 8200, 3000, state));
+  TEST_ASSERT_EQUAL_INT(BUTTON_PRESS_NONE, buttonLongPressUpdate(true, UINT32_MAX-99, 3000, state));
+  TEST_ASSERT_EQUAL_INT(BUTTON_PRESS_LONG, buttonLongPressUpdate(false, 2900, 3000, state));
 }
 
 void test_protocol_crc8_detects_packet_changes() {
@@ -377,7 +379,7 @@ void test_protocol_crc8_detects_packet_changes() {
 }
 
 void test_protocol_sequence_accepts_fresh_values_and_rejects_stale_replays() {
-  uint16_t lastSeq = 0;
+  uint32_t lastSeq = 0;
   bool hasSeq = false;
 
   TEST_ASSERT_TRUE(protocolSequenceIsFresh(10, lastSeq, hasSeq));
@@ -387,11 +389,11 @@ void test_protocol_sequence_accepts_fresh_values_and_rejects_stale_replays() {
   TEST_ASSERT_FALSE(protocolSequenceIsFresh(10, lastSeq, hasSeq));
   TEST_ASSERT_FALSE(protocolSequenceIsFresh(9, lastSeq, hasSeq));
   TEST_ASSERT_TRUE(protocolSequenceIsFresh(11, lastSeq, hasSeq));
-  TEST_ASSERT_TRUE(protocolSequenceIsFresh(0, 65535, true));
+  TEST_ASSERT_TRUE(protocolSequenceIsFresh(0u, UINT32_MAX, true));
 }
 
 void test_status_sequence_resets_after_connection_timeout() {
-  uint16_t lastSeq = 4200;
+  uint32_t lastSeq = 4200;
   bool hasSeq = true;
 
   resetSequenceAfterConnectionTimeout(false, hasSeq, lastSeq);
@@ -531,7 +533,7 @@ void test_s3_ui_detail_text_helpers_format_product_pages() {
   char buffer[96] = {};
 
   s3FormatProtocolText(buffer, sizeof(buffer));
-  TEST_ASSERT_EQUAL_STRING("协议 控制v2 状态v2", buffer);
+  TEST_ASSERT_EQUAL_STRING("协议 控制v3 状态v3", buffer);
 
   s3FormatSequenceText(buffer, sizeof(buffer), 12, 34);
   TEST_ASSERT_EQUAL_STRING("发送 12 接收 34", buffer);
@@ -686,8 +688,8 @@ void test_hil_safety_uses_neutral_pwm_while_locked() {
   TEST_ASSERT_EQUAL_INT16(76, hilActualPwm(gate));
 }
 
-void test_receiver_frame_decoder_accepts_v2_and_exposes_wire_fields() {
-  ReceiverControlFrameV2 frame = {};
+void test_receiver_frame_decoder_accepts_v3_and_exposes_wire_fields() {
+  ControlPacket frame = {};
   frame.head = CONTROL_PACKET_HEAD;
   frame.type = CONTROL_PACKET_TYPE;
   frame.version = CONTROL_PROTOCOL_VERSION;
@@ -696,13 +698,11 @@ void test_receiver_frame_decoder_accepts_v2_and_exposes_wire_fields() {
   frame.speedLevel = 2;
   frame.buttons = 0x02;
   frame.flags = CONTROL_FLAG_TAKEOVER_REQUEST;
-  frame.crc = protocolCrc8(reinterpret_cast<const uint8_t *>(&frame), sizeof(frame) - 1);
+  frame.crc = protocolCrc8(reinterpret_cast<const uint8_t *>(&frame), offsetof(ControlPacket, crc));
 
   ReceiverDecodedControl decoded = {};
   TEST_ASSERT_EQUAL(RECEIVER_FRAME_OK,
                     receiverDecodeControlFrame(reinterpret_cast<const uint8_t *>(&frame), sizeof(frame), decoded));
-  TEST_ASSERT_FALSE(decoded.legacy);
-  TEST_ASSERT_TRUE(decoded.hasSequence);
   TEST_ASSERT_EQUAL_UINT16(321, decoded.sequence);
   TEST_ASSERT_EQUAL_INT16(-456, decoded.throttle);
   TEST_ASSERT_EQUAL_UINT8(2, decoded.speedLevel);
@@ -711,7 +711,7 @@ void test_receiver_frame_decoder_accepts_v2_and_exposes_wire_fields() {
 }
 
 void test_receiver_frame_decoder_rejects_crc_and_truncated_frames() {
-  ReceiverControlFrameV2 frame = {};
+  ControlPacket frame = {};
   frame.head = CONTROL_PACKET_HEAD;
   frame.type = CONTROL_PACKET_TYPE;
   frame.version = CONTROL_PROTOCOL_VERSION;
@@ -723,7 +723,7 @@ void test_receiver_frame_decoder_rejects_crc_and_truncated_frames() {
                     receiverDecodeControlFrame(reinterpret_cast<const uint8_t *>(&frame), sizeof(frame) - 2, decoded));
 }
 
-void test_receiver_frame_decoder_keeps_legacy_packets_migratable() {
+void test_receiver_frame_decoder_rejects_legacy() {
   ReceiverControlFrameV1 frame = {};
   frame.head = CONTROL_PACKET_HEAD;
   frame.type = CONTROL_PACKET_TYPE;
@@ -732,16 +732,62 @@ void test_receiver_frame_decoder_keeps_legacy_packets_migratable() {
   frame.buttons = 0;
   frame.checksum = protocolLegacyChecksum(reinterpret_cast<const uint8_t *>(&frame), sizeof(frame));
   ReceiverDecodedControl decoded = {};
-  TEST_ASSERT_EQUAL(RECEIVER_FRAME_OK,
+  TEST_ASSERT_NOT_EQUAL(RECEIVER_FRAME_OK,
                     receiverDecodeControlFrame(reinterpret_cast<const uint8_t *>(&frame), sizeof(frame), decoded));
-  TEST_ASSERT_TRUE(decoded.legacy);
-  TEST_ASSERT_FALSE(decoded.hasSequence);
-  TEST_ASSERT_EQUAL_INT16(250, decoded.throttle);
 }
 #endif
 
+void test_receiver_authorization_and_expiry() {
+  ReceiverGate g = {};
+  TEST_ASSERT_FALSE(g.driveAllowed(0));
+  g.accept(0, 700, 0);
+  TEST_ASSERT_FALSE(g.driveAllowed(0));
+  for (unsigned i=1; i<=3; ++i) g.accept(i, 0, STATUS_FLAG_OUTPUT_LOCKED);
+  g.accept(4, 500, 0);
+  TEST_ASSERT_FALSE(g.driveAllowed(4));
+  for (unsigned i=5; i<=7; ++i) g.accept(i, 0, STATUS_FLAG_OUTPUT_LOCKED);
+  g.accept(8, 0, 0);
+  g.accept(9, 500, 0);
+  TEST_ASSERT_TRUE(g.driveAllowed(158));
+  TEST_ASSERT_FALSE(g.driveAllowed(159));
+  g.accept(160, 500, 0);
+  TEST_ASSERT_FALSE(g.driveAllowed(160));
+}
+
+void test_session_replay() {
+  RadioWindow window = {};
+  window.rotate(123);
+  TEST_ASSERT_FALSE(window.take(122, 5));
+  TEST_ASSERT_TRUE(window.take(123, 65536));
+  TEST_ASSERT_FALSE(window.take(123, 65536));
+  TEST_ASSERT_FALSE(window.take(123, 1));
+  TEST_ASSERT_TRUE(window.take(123, 65537));
+  window.rotate(456);
+  TEST_ASSERT_FALSE(window.take(123, 65538));
+  TEST_ASSERT_TRUE(window.take(456, 0));
+}
+
+void test_receiver_lock_and_wrap() {
+  ReceiverGate g = {};
+  for (unsigned i=0; i<3; ++i) g.accept(0xfffffff0u+i, 0, STATUS_FLAG_OUTPUT_LOCKED);
+  g.accept(0xfffffff4u, 0, 0);
+  TEST_ASSERT_TRUE(g.driveAllowed(2));
+  g.accept(3, 400, STATUS_FLAG_OUTPUT_LOCKED);
+  TEST_ASSERT_FALSE(g.driveAllowed(3));
+  TEST_ASSERT_EQUAL(0, g.stable);
+  g.accept(4, 0, 8);
+  g.accept(5, 0, 8);
+  g.accept(100, 0, 8);
+  g.accept(101, 0, 0);
+  TEST_ASSERT_FALSE(g.driveAllowed(101));
+}
+
 void setup() {
+
   UNITY_BEGIN();
+  RUN_TEST(test_receiver_authorization_and_expiry);
+  RUN_TEST(test_receiver_lock_and_wrap);
+  RUN_TEST(test_session_replay);
   RUN_TEST(test_pwm_mapping_uses_vesc_servo_range);
   RUN_TEST(test_pwm_mapping_applies_speed_level_limits);
   RUN_TEST(test_pwm_mapping_defaults_invalid_speed_level_to_level_1);
@@ -810,9 +856,9 @@ void setup() {
   RUN_TEST(test_hil_protocol_has_stable_error_names_and_line_limit);
   RUN_TEST(test_hil_protocol_parses_status_frame_and_decimal_sensor_value);
   RUN_TEST(test_hil_safety_uses_neutral_pwm_while_locked);
-  RUN_TEST(test_receiver_frame_decoder_accepts_v2_and_exposes_wire_fields);
+  RUN_TEST(test_receiver_frame_decoder_accepts_v3_and_exposes_wire_fields);
   RUN_TEST(test_receiver_frame_decoder_rejects_crc_and_truncated_frames);
-  RUN_TEST(test_receiver_frame_decoder_keeps_legacy_packets_migratable);
+  RUN_TEST(test_receiver_frame_decoder_rejects_legacy);
 #endif
   UNITY_END();
 }

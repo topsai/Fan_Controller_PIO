@@ -22,8 +22,8 @@ struct S3UiState {
   uint8_t receiverStatusFlags = 0;
   uint16_t statusPacketRateHz = 0;
   uint16_t statusLostPackets = 0;
-  uint16_t controlSequence = 0;
-  uint16_t lastStatusSequence = 0;
+  uint32_t controlSequence = 0;
+  uint32_t lastStatusSequence = 0;
   uint8_t displayBrightness = 0;
   bool displayDimmed = false;
   bool standbyMode = false;

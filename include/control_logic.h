@@ -25,7 +25,9 @@ inline int maxThrottleForSpeedLevel(uint8_t speedLevel) {
 
 inline int constrainedThrottle(int throttle, uint8_t speedLevel) {
   const int maxThrottle = maxThrottleForSpeedLevel(speedLevel);
-  return clampInt(throttle, -maxThrottle, maxThrottle);
+  // Gear only limits positive demand. Negative travel uses a common brake curve.
+  constexpr int brakeLimit = 1000;
+  return clampInt(throttle, -brakeLimit, maxThrottle);
 }
 
 inline int pwmDutyForThrottle(int throttle, uint8_t speedLevel, int pwmMin, int pwmMax) {
@@ -328,7 +330,8 @@ inline void rememberStatusTarget(const uint8_t *sourceMac, uint8_t *targetMac, b
   hasTarget = true;
 }
 
-inline void resetSequenceAfterConnectionTimeout(bool connected, bool &hasSequence, uint16_t &lastSequence) {
+template <typename Seq>
+inline void resetSequenceAfterConnectionTimeout(bool connected, bool &hasSequence, Seq &lastSequence) {
   if (connected) {
     return;
   }
@@ -420,7 +423,8 @@ inline ButtonPressEvent buttonLongPressUpdate(bool isDown, uint32_t nowMs, uint3
     const bool wasLong = state.longPressFired;
     state.wasDown = false;
     state.longPressFired = false;
-    return wasLong ? BUTTON_PRESS_NONE : BUTTON_PRESS_SHORT;
+    if (wasLong) return BUTTON_PRESS_NONE;
+    return nowMs - state.pressedAtMs >= longPressMs ? BUTTON_PRESS_LONG : BUTTON_PRESS_SHORT;
   }
   return BUTTON_PRESS_NONE;
 }

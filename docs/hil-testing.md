@@ -66,14 +66,16 @@ NVS CLEAR
 REMOTE FRAME <c3|s3> <hex>
 REMOTE CONTROL <c3|s3> <throttle> <speed-level> <buttons> <flags>
 REMOTE REPEAT <count>
-REMOTE INVALID <c3|s3> <crc|unknown_address|unknown_command|truncated|stale>
+REMOTE INVALID <c3|s3> <crc|unknown_address|unknown_command|truncated|stale|session>
 VESC PHYSICAL
 VESC VALUE <voltage-x100> <rpm>
 VESC FAULT
 ```
 
 `REMOTE FRAME` 与真实 ESP-NOW 回调共用帧解码入口，覆盖包长、帧头、版本、CRC、序号、固定 MAC、活动控制源、
-三包稳定门限和 failsafe。`REMOTE CONTROL` 先构造合法 v2 原始帧，再进入同一入口。
+三包稳定门限和 failsafe。`REMOTE CONTROL` 填充当前挑战和请求序号。HIL 接收器不收发真实无线帧。串口在无线认证之后注入，控制帧 37 字节、状态帧 47 字节，含 CRC 和 16 字节占位标签。详情见 [V3](protocol-v3.md)。
+
+先 RESET，再连续 3 次 `REMOTE CONTROL c3 0 1 0 8`，间隔不超过 80ms。随后发送零油门 flags=0 申请授权。接管使用 flags=9。150ms 内必须续发有效帧，建议用场景执行。
 
 ### 遥控器命令
 
@@ -108,6 +110,9 @@ SENSOR <name> PHYSICAL
 - 遥控器：输入模式、摇杆 ADC/映射/输出、校准值、档位、按钮、解锁、设置页、接收器状态、电池和输出状态。
 - S3：额外包含 CW2015、BMP280、指南针、MCU 温度和显示亮度。
 
+V3 另有 `radio_protocol`、`drive_enabled`。接收端报告 `source_locked`、`radio_ready`（串口隔离时为 false）、`c3_session`、`s3_session`。remote.frame_result 从 0 至 9 分别是成功、长度、头部、版本、CRC、会话、认证预留、字段、序号过期、来源忽略。
+遥控端报告 session、accepted_sequence、standby、status_fresh、sample_fresh、arm_phase、tx_locked、tx_throttle、takeover_active。业务授权与台架硬件锁分离。状态帧注入仅在锁定时有效。
+
 ## 输出安全锁
 
 HIL 上电、复位和重启默认锁定。10 秒没有合法 HIL 命令时自动重新锁定。
@@ -115,7 +120,7 @@ HIL 上电、复位和重启默认锁定。10 秒没有合法 HIL 命令时自�
 - 接收器锁定时，GPIO4 PWM 固定为中位 duty `76`，蜂鸣器关闭；内部仍计算期望 PWM。
 - 遥控器锁定时，不发送真实 ESP-NOW 控制包，蜂鸣器关闭；显示和内部状态继续更新。
 - Python 退出、断开和场景清理时均发送 `OUTPUTS LOCK`。
-- 自动场景默认不允许解锁。场景必须声明 `requires_outputs: true`，并在界面中人工确认。
+- 场景开始前先锁定，命令行禁止解锁。接收端有动力授权或按键动作时拒绝解锁。场景必须声明 `requires_outputs: true`，并在界面中人工确认。
 
 初次测试必须断开电机和危险负载。真实负载测试需要人员在场并确认 VESC 的 Servo/PWM 中位配置与 duty `76` 一致。
 

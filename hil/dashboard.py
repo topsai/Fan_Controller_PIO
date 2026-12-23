@@ -18,7 +18,7 @@ STATUS_FIELDS = {
     "protocol_fault", "active_controller", "stable_packets", "remote", "vesc",
     "diagnostics", "expected_outputs", "actual_outputs", "armed", "settings_mode",
     "input_modes", "joystick", "speed_level", "buttons", "receiver", "battery",
-    "sensors", "display",
+    "sensors", "display", "sample_fresh", "drive_enabled", "source_locked", "radio_ready", "arm_phase",
 }
 
 
@@ -95,7 +95,7 @@ class Dashboard:
         ttk.Button(top, text="刷新端口", command=self.refresh_ports).pack(side="left", padx=4)
         ttk.Button(top, text="连接", command=self.connect).pack(side="left", padx=4)
         ttk.Button(top, text="断开", command=self.disconnect).pack(side="left")
-        self.banner = self.tk.Label(top, text="未连接 / 输出已锁定", bg="#555", fg="white", padx=12, pady=5)
+        self.banner = self.tk.Label(top, text="未连接 / 输出状态未知", bg="#555", fg="white", padx=12, pady=5)
         self.banner.pack(side="left", padx=12)
         self.meta = ttk.Label(top, text="固件：不可用  HIL：不可用  最后响应：不可用")
         self.meta.pack(side="left", fill="x", expand=True)
@@ -114,6 +114,8 @@ class Dashboard:
 
     def _build_live(self, parent):
         fields = [
+            ("drive_enabled", "动力授权"), ("arm_phase", "解锁阶段"), ("sample_fresh", "采样有效"),
+            ("source_locked", "接收端联锁"), ("radio_ready", "无线就绪"),
             ("role", "固件角色"), ("connected", "业务连接"), ("failsafe", "失控保护"),
             ("active_controller", "活动遥控器"), ("armed", "遥控器解锁"),
             ("joystick", "摇杆"), ("speed_level", "档位"), ("receiver", "接收器状态"),
@@ -150,8 +152,8 @@ class Dashboard:
         self.ttk.Button(safety, text="锁定输出", command=lambda: self.send("OUTPUTS LOCK")).pack(side="left")
         self.ttk.Button(safety, text="解锁输出", command=self.unlock).pack(side="left", padx=6)
         groups = [
-            ("接收器帧", ["REMOTE CONTROL c3 0 1 0 0", "REMOTE CONTROL c3 -1000 1 0 0",
-                         "REMOTE CONTROL s3 0 1 0 1", "REMOTE REPEAT 3", "VESC VALUE 4800 12000", "VESC FAULT"]),
+            ("接收器帧", ["REMOTE CONTROL c3 0 1 0 8", "REMOTE CONTROL c3 0 1 0 0", "REMOTE CONTROL c3 -1000 1 0 0",
+                         "REMOTE CONTROL s3 0 1 0 9", "REMOTE REPEAT 3", "VESC VALUE 4800 12000", "VESC FAULT"]),
             ("遥控器输入", ["INPUT JOYSTICK 2048", "INPUT JOYSTICK 0", "INPUT JOYSTICK 4095",
                            "INPUT SPEED 1", "INPUT SPEED 2", "INPUT SPEED 3",
                            "BUTTON 1 CLICK", "BUTTON 1 HOLD 3000", "BUTTON 2 CLICK"]),
@@ -193,6 +195,8 @@ class Dashboard:
             self.port_var.set(ports[0])
 
     def connect(self):
+        if self.scenario_running:
+            return
         port = self.port_var.get()
         if not port:
             return
@@ -206,6 +210,7 @@ class Dashboard:
             self._log({"error": str(error)})
 
     def disconnect(self):
+        self.stop_event.set()
         self.connection.disconnect()
         self._render(disconnected_snapshot())
         self._log({"event": "disconnected"})
@@ -214,20 +219,30 @@ class Dashboard:
         if self.connection.connected and self.messagebox.askyesno(
             "确认真实输出", "确认已断开电机/危险负载并允许真实输出？"
         ):
-            self.send("OUTPUTS UNLOCK")
+            self.send("OUTPUTS UNLOCK", confirmed=True)
 
-    def send(self, command):
+    def send(self, command, confirmed=False):
+        if self.scenario_running:
+            if command.split() != ["OUTPUTS", "LOCK"]:
+                return None
+            self.stop_event.set()
+        if not confirmed and command.split() == ["OUTPUTS", "UNLOCK"]:
+            return self.unlock()
         if not command or not self.connection.connected:
             self._log({"error": "未连接串口"})
             return None
         try:
             response = self.connection.client.command(command)
+            if command.split() == ["OUTPUTS", "UNLOCK"]:
+                self.banner.configure(text="输出已解锁", bg="#b3261e")
             if response.get("type") == "status":
                 self.connection.snapshot = response
                 self._render(response)
             return response
         except Exception as error:
             self._log({"error": str(error), "command": command})
+            if command == "STATUS":
+                self.disconnect()
             return None
 
     def run_scenario(self):

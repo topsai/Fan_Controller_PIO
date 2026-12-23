@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "name": "transmitter V3",
+  "steps": [
+    {"command":"RESET"},
+    {"command":"INPUT JOYSTICK 4095"},
+    {"command":"STATUS FRAME 5a020301000000c9ffc012000000000000080100000001000000000000001300000000000000000000000000000000"},
+    {"command":"STATUS FRAME 5a020301000000c9ffc012000000000000080100000001000000000000001300000000000000000000000000000000","expect_error":"frame_rejected"},
+    {"command":"STATUS","expect":{"radio_protocol":3,"drive_enabled":false,"tx_throttle":0,"session":"1","status_fresh":true}},
+    {"command":"STATUS FRAME 5a020302000000c9ffc01200000000000018020000000200000000000000fc00000000000000000000000000000000"},
+    {"command":"STATUS","expect":{"standby":true,"connected":false,"tx_locked":true}},
+    {"command":"STATUS FRAME 5a020303000000c9ffc01200000000000008030000000100000000000000d500000000000000000000000000000000","expect_error":"frame_rejected"},
+    {"command":"STATUS FRAME 5a020304000000c9ffc01200000000000008040000000200000000000000ce00000000000000000000000000000000"},
+    {"wait_seconds":0.6},
+    {"command":"STATUS","expect":{"status_fresh":false,"drive_enabled":false,"tx_throttle":0}},
+    {"command":"BUTTON 1 HOLD 3200"},
+    {"wait_seconds":3.4},
+    {"command":"STATUS","expect":{"takeover_active":true,"tx_locked":true,"settings_mode":false}},
+    {"wait_seconds":0.85},
+    {"command":"STATUS","expect":{"takeover_active":false,"outputs_unlocked":false}},
+    {"command":"RESET"}
+  ]
+}

@@ -6,6 +6,7 @@ __pycache__/
 .venv/
 venv/
 hil/reports/
+/include/radio_keys_local.h
 
 # SquareLine Studio local/cache artifacts
 tools/ui_projects/**/cache/

@@ -24,10 +24,10 @@
 
 | 项目 | 命令 | 通过标准 |
 | --- | --- | --- |
-| C3 10 秒诊断连通性 | `python tools/diagnostics/link_test.py --receiver-port COM4 --remote-port COM5` | 双方 `DIAG PING` 成功，样本均 `connected=1` |
-| S3 10 秒诊断连通性 | `python tools/diagnostics/link_test.py --receiver-port COM4 --remote-port COM3` | 双方 `DIAG PING` 成功，样本均 `connected=1` |
+| C3 10 秒诊断连通性 | `python tools/diagnostics/link_test.py --receiver-port COM4 --remote-port COM5` | V3 HIL 采样连接有效且硬件锁定 |
+| S3 10 秒诊断连通性 | `python tools/diagnostics/link_test.py --receiver-port COM4 --remote-port COM3` | V3 HIL 采样连接有效且硬件锁定 |
 | 多遥控器主动切换 | `python tools/diagnostics/link_test.py --receiver-port COM4 --remote-a COM5 --remote-b COM3` | 普通包不能抢占；带接管 flag 后 active 在 C3/S3 间切换 |
-| 30 分钟诊断稳定性 | `python tools/diagnostics/link_test.py --receiver-port COM4 --remote-port COM5 --long` | 必须手动触发；全程无掉线，最终 `PASS duration=1800s` |
+| 30 分钟诊断稳定性 | `python tools/diagnostics/link_test.py --receiver-port COM4 --remote-port COM5 --long` | 必须手动触发；每轮注入通过，见 connectivity-test.md，非连续 RF 测试 |
 | 30 分钟轮换稳定性 | `python tools/diagnostics/link_test.py --receiver-port COM4 --remote-a COM5 --remote-b COM3 --long` | 必须手动触发；轮换过程中无掉线 |
 
 ## 实物功能

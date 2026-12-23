@@ -11,7 +11,7 @@
 #include <string.h>
 
 static constexpr size_t HIL_MAX_LINE_LENGTH = 192;
-static constexpr size_t HIL_MAX_TEXT_LENGTH = 64;
+static constexpr size_t HIL_MAX_TEXT_LENGTH = 96;
 static constexpr uint8_t HIL_PROTOCOL_VERSION = 1;
 
 enum HilCommandType : uint8_t {
@@ -67,6 +67,15 @@ inline bool hilParseUint32(const char *text, uint32_t &value) {
   if (errno == ERANGE || end == text || *end != '\0' || parsed > UINT32_MAX) return false;
   value = static_cast<uint32_t>(parsed);
   return true;
+}
+
+inline uint32_t hilOverflowSequence(char *line) {
+  line[HIL_MAX_LINE_LENGTH - 1] = 0;
+  char *save = nullptr;
+  const char *prefix = strtok_r(line, " \t", &save);
+  uint32_t sequence = 0;
+  if (prefix && !strcmp(prefix, "HIL")) hilParseUint32(strtok_r(nullptr, " \t", &save), sequence);
+  return sequence;
 }
 
 inline bool hilParseInt32(const char *text, int32_t &value) {

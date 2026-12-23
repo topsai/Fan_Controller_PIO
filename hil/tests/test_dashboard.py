@@ -1,6 +1,7 @@
 import unittest
 
-from hil.dashboard import ConnectionController, STATUS_FIELDS, disconnected_snapshot
+from unittest.mock import Mock
+from hil.dashboard import Dashboard, ConnectionController, STATUS_FIELDS, disconnected_snapshot
 
 
 class FakeTransport:
@@ -9,6 +10,12 @@ class FakeTransport:
 
 
 class DashboardStateTest(unittest.TestCase):
+    def test_manual_command_requires_confirmation(self):
+        ui = Mock(scenario_running=False)
+        Dashboard.send(ui, "OUTPUTS  UNLOCK")
+        ui.unlock.assert_called_once()
+        ui.connection.client.command.assert_not_called()
+
     def test_initialization_does_not_open_a_serial_port(self):
         opened = []
         controller = ConnectionController(lambda port: opened.append(port) or FakeTransport())

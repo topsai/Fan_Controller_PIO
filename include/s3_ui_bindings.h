@@ -151,7 +151,7 @@ inline void s3FormatProtocolText(char *buffer, size_t bufferSize) {
   snprintf(buffer, bufferSize, "协议 控制v%u 状态v%u", CONTROL_PROTOCOL_VERSION, STATUS_PROTOCOL_VERSION);
 }
 
-inline void s3FormatSequenceText(char *buffer, size_t bufferSize, uint16_t controlSequence, uint16_t statusSequence) {
+inline void s3FormatSequenceText(char *buffer, size_t bufferSize, uint32_t controlSequence, uint32_t statusSequence) {
   if (bufferSize == 0) {
     return;
   }

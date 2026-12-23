@@ -39,6 +39,13 @@ class HilClientTest(unittest.TestCase):
         with self.assertRaisesRegex(HilCommandError, "invalid_argument"):
             client.command("INPUT SPEED 9")
 
+    def test_rejects_hidden_second_command(self):
+        for text in ("PING\nHIL 2 OUTPUTS UNLOCK", "OUTPUTS UNLOCK\x00junk"):
+            client = HilClient(FakeTransport([]))
+            with self.assertRaises(ProtocolError):
+                client.command(text)
+            self.assertFalse(client.transport.lines)
+
     def test_timeout_is_not_hidden(self):
         client = HilClient(FakeTransport([TimeoutError("no response")]))
         with self.assertRaises(TimeoutError):

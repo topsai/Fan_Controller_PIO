@@ -1,5 +1,7 @@
 # Fan Controller PIO Documentation
 
+V3 当前基线见 [控制协议与台架验收](protocol-v3.md)。三端同步升级，换机先[恢复配钥](../tools/radio/README.md)。下文旧协议与旧时限仅作历史参考。
+
 本目录记录 Fan Controller 从 Arduino IDE 迁移到 VSCode + PlatformIO 后的项目资料。
 
 ## 文档索引

@@ -25,6 +25,8 @@
 #include "hil_protocol.h"
 #include "hil_safety.h"
 #endif
+#include "radio_keys.h"
+#include "tx_safety.h"
 
 // ========== 引脚定义 ==========
 #define SWITCH_PIN_1 6   // 三档开关档位1
@@ -43,7 +45,6 @@
 // ========== 参数配置 ==========
 #define CONTROL_RATE_HZ 100    // 控制频率100Hz
 #define TELEMETRY_RATE_HZ 20   // 回传频率20Hz
-#define HEARTBEAT_TIMEOUT 500  // 心跳超时500ms
 #define JOYSTICK_DEADZONE 50   // 摇杆死区
 #define ADC_CENTER 2048        // ADC中心点（12位ADC）
 #define OLED_WIDTH 128
@@ -51,10 +52,7 @@
 #define OLED_ADDR 0x3C
 #define ESPNOW_CHANNEL 1
 #define ARM_BRAKE_THRESHOLD -900
-#define ARM_BRAKE_HOLD_MS 3000
-#define THROTTLE_SLEW_STEP 40
 #define TAKEOVER_LONG_PRESS_MS 3000
-#define TAKEOVER_REQUEST_WINDOW_MS 1000
 #define SETTINGS_NAMESPACE "tx_cfg"
 #define JOYSTICK_CENTER_KEY "joy_center"
 #define JOYSTICK_NEUTRAL_MIN_KEY "joy_n_min"
@@ -80,36 +78,6 @@ float localBatteryVoltage = 0.0;
 uint8_t localBatteryPercent = 0;
 bool cw2015Available = false;
 bool lowBatteryWarned = false;
-
-// ========== 数据结构 ==========
-#pragma pack(push, 1)
-
-typedef struct {
-  uint8_t head;        // 帧头 0xA5
-  uint8_t type;        // 0x01=控制数据
-  uint8_t version;
-  uint16_t sequence;
-  int16_t throttle;    // 油门/刹车 (-1000~1000，回中=0)
-  uint8_t speedLevel;  // 速度档位 1/2/3
-  uint8_t buttons;     // 按钮状态 bit0=按钮1, bit1=按钮2
-  uint8_t flags;
-  uint8_t crc;
-} ControlPacket;
-
-typedef struct {
-  uint8_t head;         // 帧头 0x5A
-  uint8_t type;         // 0x02=状态数据
-  uint8_t version;
-  uint16_t sequence;
-  int16_t rssi;         // 信号强度
-  uint16_t voltage;     // 电池电压(x100)
-  uint8_t motorPWM[4];  // 电机PWM值
-  uint16_t speed;       //速度值（如km/h×10或RPM）
-  uint8_t status;       // 状态标志
-  uint8_t crc;
-} StatusPacket;
-
-#pragma pack(pop)
 
 void beep(uint16_t frequency_hz, uint16_t duration_ms);
 void onDataSent(const uint8_t *mac_addr, esp_now_send_status_t status);
@@ -145,20 +113,13 @@ int joystickAdcRaw = ADC_CENTER;
 bool transmitterArmed = false;
 bool settingsMode = false;
 bool joystickCalibrateRequested = false;
-uint32_t armBrakeHoldStartMs = 0;
-bool armBrakeHolding = false;
 ButtonLongPressState button1LongPressState = {};
-uint32_t takeoverRequestUntilMs = 0;
 
 // 连接状态
 volatile bool connected = false;
-volatile uint32_t lastRecvTime = 0;
 volatile int16_t rssiValue = -100;
 volatile uint16_t voltageValue = 0;
 volatile uint16_t speedValue = 0;  // ← 新增：存储回传速度
-uint16_t controlSequence = 0;
-uint16_t lastStatusSequence = 0;
-bool hasStatusSequence = false;
 volatile uint8_t receiverStatusFlags = 0;
 uint32_t diagnosticStatusPackets = 0;
 uint32_t diagnosticLostPackets = 0;
@@ -178,6 +139,30 @@ uint32_t hilButton2ReleaseAt = 0;
 uint32_t hilLastSequence = 0;
 char hilLastError[24] = "ok";
 #endif
+
+TxLink<false> tx;
+TxView output;
+
+void refreshTx() {
+  const TxSnapshot state = tx.snapshot();
+  output = state.output;
+  connected = output.connected;
+  transmitterArmed = output.drive;
+  joystickValue = output.throttle;
+  rssiValue = state.packets ? state.status.rssi : -100;
+  voltageValue = state.status.voltage;
+  speedValue = state.status.speed;
+  receiverStatusFlags = state.status.status;
+  diagnosticLostPackets = state.lost;
+  diagnosticStatusPackets = state.packets;
+}
+
+void publishInputs(uint32_t sampledAt) {
+  const bool armed = transmitterArmed;
+  tx.publish(sampledAt, joystickRawValue, speedLevel, buttonState, settingsMode);
+  refreshTx();
+  if (!armed && transmitterArmed) beep(BEEP_FREQ_CONNECTED, 80);
+}
 
 // ========== 硬件定时器中断 ==========
 void IRAM_ATTR onControlTimer() {
@@ -358,13 +343,13 @@ void setupESPNOW() {
   }
 
   esp_now_register_send_cb(onDataSent);
-  esp_now_register_recv_cb(onDataRecv);
+
 
   // 添加配对
   esp_now_peer_info_t peerInfo = {};
   memcpy(peerInfo.peer_addr, receiverMac, 6);
   peerInfo.channel = ESPNOW_CHANNEL;
-  peerInfo.encrypt = false;
+  if (!configureRadioPeer(peerInfo, false)) return;
 
   // 先删除可能存在的旧配对
   esp_now_del_peer(receiverMac);
@@ -374,6 +359,8 @@ void setupESPNOW() {
     return;
   }
 
+  tx.enableRadio();
+  esp_now_register_recv_cb(onDataRecv);
   Serial.println("ESP-NOW初始化完成");
   Serial.print("本机MAC: ");
   Serial.println(WiFi.macAddress());
@@ -402,15 +389,6 @@ void readJoystick() {
   joystickAdcRaw = raw;
   const int16_t targetThrottle = joystickToThrottleNeutralRange(raw, joystickNeutralMin, joystickNeutralMax);
   joystickRawValue = targetThrottle;
-  if (!settingsMode && !transmitterArmed &&
-      shouldArmByBrakeHold(targetThrottle, millis(), armBrakeHoldStartMs, armBrakeHolding,
-                           ARM_BRAKE_THRESHOLD, ARM_BRAKE_HOLD_MS)) {
-    transmitterArmed = true;
-    armBrakeHolding = false;
-    beep(BEEP_FREQ_CONNECTED, 80);
-  }
-  const int16_t safeTarget = settingsMode ? 0 : safeThrottleForArming(targetThrottle, transmitterArmed);
-  joystickValue = slewLimitedThrottle(joystickValue, safeTarget, THROTTLE_SLEW_STEP);
 }
 
 void readSwitches() {
@@ -467,16 +445,11 @@ void readButtons() {
   if (button1Event == BUTTON_PRESS_SHORT) {
     button1Pressed = true;
     settingsMode = !settingsMode;
-    transmitterArmed = false;
-    armBrakeHolding = false;
-    joystickValue = 0;
+    tx.disarm();
     buttonState = 0;
     beep(BEEP_FREQ_BUTTON, 50);  // 按键音
   } else if (button1Event == BUTTON_PRESS_LONG) {
-    takeoverRequestUntilMs = millis() + TAKEOVER_REQUEST_WINDOW_MS;
-    transmitterArmed = false;
-    armBrakeHolding = false;
-    joystickValue = 0;
+    tx.disarm(true);
     beep(BEEP_FREQ_CONNECTED, 80);
   }
 
@@ -528,29 +501,7 @@ void alarmBeep() {
 }
 
 void sendControlData() {
-  ControlPacket pkt = {};
-  pkt.head = CONTROL_PACKET_HEAD;
-  pkt.type = CONTROL_PACKET_TYPE;
-  pkt.version = CONTROL_PROTOCOL_VERSION;
-  pkt.sequence = controlSequence++;
-  pkt.throttle = joystickValue;
-  pkt.speedLevel = speedLevel;
-  pkt.buttons = buttonState;
-  pkt.flags = transmitterArmed ? 0 : STATUS_FLAG_OUTPUT_LOCKED;
-  if (millis() < takeoverRequestUntilMs) {
-    pkt.flags |= CONTROL_FLAG_TAKEOVER_REQUEST;
-  }
-  pkt.crc = protocolCrc8((const uint8_t *)&pkt, sizeof(pkt) - 1);
-
-  // 非阻塞发送
-#ifdef FAN_CONTROLLER_HIL
-  if (!hilOutputGate.unlocked) return;
-#endif
-  esp_err_t result = esp_now_send(receiverMac, (uint8_t *)&pkt, sizeof(pkt));
-
-  if (result != ESP_OK) {
-    Serial.println("发送失败");
-  }
+  tx.send(receiverMac);
 }
 
 // ========== ESP-NOW回调 ==========
@@ -561,28 +512,11 @@ void onDataSent(const uint8_t *mac_addr, esp_now_send_status_t status) {
 }
 
 void onDataRecv(const uint8_t *mac, const uint8_t *data, int len) {
-  if (len == sizeof(StatusPacket)) {
-    StatusPacket *pkt = (StatusPacket *)data;
-
-    // 验证帧头和类型
-    if (pkt->head != STATUS_PACKET_HEAD || pkt->type != STATUS_PACKET_TYPE || pkt->version != STATUS_PROTOCOL_VERSION) return;
-
-    if (protocolCrc8((const uint8_t *)pkt, sizeof(StatusPacket) - 1) != pkt->crc) return;
-    if (!protocolSequenceIsFresh(pkt->sequence, lastStatusSequence, hasStatusSequence)) return;
-    protocolRememberSequence(pkt->sequence, lastStatusSequence, hasStatusSequence);
-
-    // 更新状态
-    rssiValue = pkt->rssi;
-    voltageValue = pkt->voltage;
-    speedValue = pkt->speed;  // 保存速度
-    receiverStatusFlags = pkt->status;
-    lastRecvTime = millis();
-    connected = true;
-    diagnosticStatusPackets++;
-  }
+  if (mac && !memcmp(mac, receiverMac, 6)) tx.receive(data, len);
 }
 
 void printDiagnosticStatus() {
+  refreshTx();
   char line[96] = {};
   diagnosticFormatStatusLine(line,
                              sizeof(line),
@@ -590,41 +524,20 @@ void printDiagnosticStatus() {
                              connected,
                              diagnosticStatusPackets,
                              diagnosticLostPackets,
-                             diagnosticFaultCount);
-  Serial.println(line);
+                             diagnosticFaultCount + tx.snapshot().faults);
+  Serial.print(line);
+  Serial.println(" protocol=3 legacy=0");
 }
 
 void handleDiagnosticCommand(const String &line) {
   if (line == "DIAG PING") {
-    Serial.println("DIAG PONG role=transmitter protocol=2");
+    Serial.println("DIAG PONG role=transmitter protocol=3 legacy=0");
     return;
   }
   if (line == "DIAG STATUS") {
     printDiagnosticStatus();
     return;
   }
-#ifdef FAN_CONTROLLER_HIL
-  if (line.startsWith("DIAG SIMSTATUS ")) {
-    int rssi = -60;
-    int voltage = 4800;
-    int speed = 0;
-    int status = 0;
-    if (sscanf(line.c_str(), "DIAG SIMSTATUS %d %d %d %d", &rssi, &voltage, &speed, &status) != 4) {
-      Serial.println("DIAG ERR simstatus");
-      diagnosticFaultCount++;
-      return;
-    }
-    rssiValue = (int16_t)rssi;
-    voltageValue = (uint16_t)clampInt(voltage, 0, 65535);
-    speedValue = (uint16_t)clampInt(speed, 0, 65535);
-    receiverStatusFlags = (uint8_t)clampInt(status, 0, 255);
-    lastRecvTime = millis();
-    connected = true;
-    diagnosticStatusPackets++;
-    Serial.println("DIAG OK simstatus");
-    return;
-  }
-#endif
   if (line.length() > 0) {
     Serial.println("DIAG ERR unknown");
     diagnosticFaultCount++;
@@ -633,7 +546,7 @@ void handleDiagnosticCommand(const String &line) {
 
 void updateDiagnosticSerial() {
   static String line;
-  while (Serial.available() > 0) {
+  for (int budget=192; budget && Serial.available() > 0; --budget) {
     const char c = (char)Serial.read();
     if (c == '\r') {
       continue;
@@ -674,11 +587,13 @@ bool decodeHilHex(const char *text, uint8_t *output, size_t capacity, size_t &le
 }
 
 void sendHilStatus(uint32_t sequence) {
+  refreshTx();
   Serial.printf("{\"type\":\"status\",\"sequence\":%lu,\"ok\":true,"
                 "\"firmware\":\"fan-controller-c3-transmitter\",\"protocol\":%u,\"role\":\"transmitter\","
                 "\"uptime_ms\":%lu,\"last_sequence\":%lu,\"last_result\":\"%s\",",
                 static_cast<unsigned long>(sequence), HIL_PROTOCOL_VERSION, static_cast<unsigned long>(millis()),
                 static_cast<unsigned long>(hilLastSequence), hilLastError);
+  tx.printHil(output);
   Serial.printf("\"outputs_unlocked\":%s,\"connected\":%s,\"armed\":%s,\"settings_mode\":%s,"
                 "\"input_modes\":{\"joystick\":\"%s\",\"speed\":\"%s\"},",
                 hilOutputGate.unlocked ? "true" : "false", connected ? "true" : "false",
@@ -694,20 +609,25 @@ void sendHilStatus(uint32_t sequence) {
                 "\"actual_outputs\":{\"radio_send\":%s,\"buzzer\":%s}}\n",
                 rssiValue, voltageValue, speedValue, receiverStatusFlags, cw2015Available ? "true" : "false",
                 localBatteryVoltage, localBatteryPercent, hilOutputGate.expectedBuzzer ? "true" : "false",
-                hilOutputGate.unlocked ? "true" : "false", hilActualBuzzer(hilOutputGate) ? "true" : "false");
+                tx.radioEnabled() ? "true" : "false", hilActualBuzzer(hilOutputGate) ? "true" : "false");
 }
 
 void handleHilCommand(const HilCommand &command) {
   hilLastSequence = command.sequence;
   strcpy(hilLastError, "ok");
-  hilOutputGate.lastCommandAt = millis();
+  const uint32_t commandAt = millis();
+  if (hilApplyOutputWatchdog(hilOutputGate, commandAt, HIL_OUTPUT_WATCHDOG_MS)) {
+    tx.setLocal(true);
+    noTone(BUZZER_PIN);
+  }
+  hilOutputGate.lastCommandAt = commandAt;
   switch (command.type) {
     case HIL_COMMAND_PING: sendHilAck(command.sequence, true); return;
     case HIL_COMMAND_STATUS: sendHilStatus(command.sequence); return;
     case HIL_COMMAND_OUTPUTS_LOCK:
-      hilSetOutputsUnlocked(hilOutputGate, false, millis()); noTone(BUZZER_PIN); sendHilAck(command.sequence, true); return;
+      tx.setLocal(true); hilSetOutputsUnlocked(hilOutputGate, false, millis()); noTone(BUZZER_PIN); sendHilAck(command.sequence, true); return;
     case HIL_COMMAND_OUTPUTS_UNLOCK:
-      hilSetOutputsUnlocked(hilOutputGate, true, millis()); sendHilAck(command.sequence, true); return;
+      tx.setLocal(false); hilSetOutputsUnlocked(hilOutputGate, true, millis()); sendHilAck(command.sequence, true); return;
     case HIL_COMMAND_INPUT_JOYSTICK:
       if (strcmp(command.text, "PHYSICAL") == 0 || strcmp(command.text, "physical") == 0) hilJoystickPhysical = true;
       else if (command.values[0] >= 0 && command.values[0] <= 4095) { hilJoystickPhysical = false; hilJoystickRaw = command.values[0]; }
@@ -731,20 +651,18 @@ void handleHilCommand(const HilCommand &command) {
       uint8_t bytes[sizeof(StatusPacket)] = {};
       size_t length = 0;
       if (!decodeHilHex(command.data, bytes, sizeof(bytes), length)) { sendHilAck(command.sequence, false, "invalid_argument"); return; }
-      const uint32_t before = diagnosticStatusPackets;
-      onDataRecv(receiverMac, bytes, static_cast<int>(length));
-      if (diagnosticStatusPackets == before) { sendHilAck(command.sequence, false, "frame_rejected"); return; }
+      if (!tx.receive(bytes, static_cast<int>(length), true)) { sendHilAck(command.sequence, false, "frame_rejected"); return; }
       sendHilAck(command.sequence, true); return;
     }
     case HIL_COMMAND_NVS_CLEAR:
       preferences.begin(SETTINGS_NAMESPACE, false); preferences.clear(); preferences.end();
       sendHilAck(command.sequence, true); return;
     case HIL_COMMAND_RESET:
-      hilSetOutputsUnlocked(hilOutputGate, false, millis()); hilJoystickPhysical = true; hilSpeedPhysical = true;
-      hilButton1Down = false; hilButton2Down = false; transmitterArmed = false; joystickValue = 0;
+      tx.setLocal(true, true); hilSetOutputsUnlocked(hilOutputGate, false, millis()); hilJoystickPhysical = true; hilSpeedPhysical = true;
+      hilButton1Down = false; hilButton2Down = false; tx.disarm();
       noTone(BUZZER_PIN); sendHilAck(command.sequence, true); return;
     case HIL_COMMAND_REBOOT:
-      hilSetOutputsUnlocked(hilOutputGate, false, millis()); noTone(BUZZER_PIN); sendHilAck(command.sequence, true);
+      tx.setLocal(true); hilSetOutputsUnlocked(hilOutputGate, false, millis()); noTone(BUZZER_PIN); sendHilAck(command.sequence, true);
       Serial.flush(); delay(50); ESP.restart(); return;
     default: strcpy(hilLastError, "unsupported"); sendHilAck(command.sequence, false, "unsupported"); return;
   }
@@ -754,11 +672,11 @@ void pollHilSerial() {
   static char line[HIL_MAX_LINE_LENGTH] = {};
   static size_t length = 0;
   static bool discarding = false;
-  while (Serial.available() > 0) {
+  for (int budget=192; budget && Serial.available() > 0; --budget) {
     const char value = static_cast<char>(Serial.read());
     if (value == '\r') continue;
     if (value == '\n') {
-      if (discarding) { discarding = false; length = 0; sendHilAck(0, false, "line_too_long"); continue; }
+      if (discarding) { discarding = false; length = 0; sendHilAck(hilOverflowSequence(line), false, "line_too_long"); continue; }
       if (length == 0) { sendHilAck(0, false, "empty"); continue; }
       line[length] = '\0';
       HilCommand command = {};
@@ -775,21 +693,16 @@ void pollHilSerial() {
   const uint32_t now = millis();
   if (hilButton1Down && static_cast<int32_t>(now - hilButton1ReleaseAt) >= 0) hilButton1Down = false;
   if (hilButton2Down && static_cast<int32_t>(now - hilButton2ReleaseAt) >= 0) hilButton2Down = false;
-  if (hilApplyOutputWatchdog(hilOutputGate, now, HIL_OUTPUT_WATCHDOG_MS)) noTone(BUZZER_PIN);
+  if (hilApplyOutputWatchdog(hilOutputGate, now, HIL_OUTPUT_WATCHDOG_MS)) {
+    tx.setLocal(true);
+    noTone(BUZZER_PIN);
+  }
 }
 #endif
 
 // ========== 连接状态检测 ==========
 void checkConnection() {
-  if (millis() - lastRecvTime > HEARTBEAT_TIMEOUT) {
-    if (connected) {
-      connected = false;
-      resetSequenceAfterConnectionTimeout(connected, hasStatusSequence, lastStatusSequence);
-      Serial.println("⚠️ 接收机断线！");
-    } else {
-      resetSequenceAfterConnectionTimeout(connected, hasStatusSequence, lastStatusSequence);
-    }
-  }
+  refreshTx();
 }
 
 int16_t drawC3Text(int16_t x, int16_t y, const char *text) {
@@ -917,7 +830,7 @@ void updateDisplay() {
   const char *direction = c3HomeDirectionLabel(joystickValue);
   display.printf("%s SPD:%d %s:%4d\n", c3HomeArmLabel(transmitterArmed), speedLevel, direction, abs(joystickValue));
   if (!transmitterArmed && joystickRawValue <= ARM_BRAKE_THRESHOLD) {
-    display.println("Hold BRK 3s");
+    display.println(!strcmp(output.phase, "release") ? "Release BRK" : "Hold BRK 3s");
   }
 
   // 第3行：速度
@@ -988,16 +901,16 @@ void loop() {
   updateDiagnosticSerial();
 #endif
   // 1. 读取所有输入（每次循环都读，保证实时性）
+  const uint32_t sampledAt = millis();
   readJoystick();
   readSwitches();
   readButtons();
   if (joystickCalibrateRequested) {
     joystickCalibrateRequested = false;
-    joystickValue = 0;
+    tx.disarm();
     calibrateJoystickCenter();
-    transmitterArmed = false;
-    armBrakeHolding = false;
   }
+  publishInputs(sampledAt);
   if (readBatteryFlag && cw2015Available) {
     portENTER_CRITICAL(&timerMux);
     readBatteryFlag = false;
@@ -1039,7 +952,7 @@ void loop() {
   checkConnection();
 
   // 5. 断线报警
-  if (!connected) {
+  if (!connected && !output.standby) {
     alarmBeep();
   }
 
